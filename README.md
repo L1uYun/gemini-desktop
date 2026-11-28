@@ -55,14 +55,14 @@ bash scripts/install.sh
 | 命令 | 用途 |
 | --- | --- |
 | `doctor` | 检查权限、锁屏、Gemini 是否就绪 |
-| `chats [--all]` | 列边栏对话，默认只列最近 100 条；`--all` 扫全量历史并附菜单栏（慢） |
+| `chats [--all] [--limit N]` | 列边栏对话，默认只读最近 100 条（`--limit` 可调）；`--all` 扫全量历史并附菜单栏（慢） |
 | `folders` | 列 Gemini 里已收藏的文件夹 |
 | `new --title X [--workspace D]` | 新建 Task 对话 |
 | `open --chat X` | 切到指定对话 |
 | `read [--chat X]` | 读对话正文、忙碌状态、确认卡片 |
 | `ask --chat X ...` | 提问，默认等到回复；`--no-wait` 只返回 taskId |
 | `poll <taskId> [--wait]` | 查任务状态或阻塞等结果 |
-| `tasks [--limit N]` | 列本机近期任务记录 |
+| `tasks [--limit N] [--status S] [--reconcile]` | 列本机任务记录；`--reconcile` 把长时间没更新的 `in_flight` 记录标为 `abandoned`（默认 dry-run，加 `--apply` 才写盘，不删文件） |
 | `model [名字] [--set-default]` | 查看/切换模型，可持久化为默认 |
 
 `ask` 的提示词可以用 `-m "文本"`、`-f /abs/path/file.md` 或 `--stdin` 传入，三选一。
@@ -74,24 +74,22 @@ bash scripts/install.sh
 | --- | --- | --- |
 | `0` | 成功（拿到回复，或异步提交成功） | 读 `reply` 或 `taskId` |
 | `1` | 等待超时，或单次 `poll` 时任务仍在生成 | **不要重发**，用 `poll <taskId> --wait` 续接。若结果里带 `lastLookupError`：`conversation_not_found` 类说明找不到对话；`ax_tree_truncated` 说明对话太长、界面树仍被截断，当前无法可靠判断完成，建议换一个新对话继续 |
-| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题。窗口被隐藏或不是全尺寸时返回 `app_hidden` / `app_not_full_view`，CLI 不会把窗口唤出来；先让 Gemini 窗口出现再重试。窗口被关闭时会自动恢复并立刻还焦点。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可 |
+| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题。窗口被隐藏或不是全尺寸时返回 `app_hidden` / `app_not_full_view`，CLI 不会把窗口唤出来；先让 Gemini 窗口出现再重试。窗口被关闭时会自动恢复并尝试还焦点（受系统协作激活限制，best-effort）。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可 |
 | `3` | Gemini 弹了人工确认卡或澄清提问卡 | 在 Gemini 里选完提交，再 `poll <taskId> --wait` 接回结果；或一开始加 `--wait-attention` |
 | `4` | 目标对话正在生成 | 只有加 `--fail-if-busy` 时才立即返回；默认会先等最多 60 秒 |
 
 ## 关键机制
 
-### 永不抢前台
+### 前台焦点
 
-所有 UI 操作走辅助功能接口，不动鼠标。内置的 `focus_guard` 是兜底：操作前后记录
-前台应用和窗口隐藏状态，万一某次操作让 Gemini 露头，会立刻切回去，原本隐藏的窗口
-继续保持隐藏。
+常规 UI 操作全部走辅助功能接口，不激活应用、不动鼠标。新建或切换对话前还有一道
+只读预检：窗口被隐藏或不是全尺寸时直接返回 `app_hidden` / `app_not_full_view`，
+不会为了让命令成功把窗口唤出来。
 
-新建或切换对话前还有一道只读预检：窗口被隐藏或不是全尺寸时直接返回
-`app_hidden` / `app_not_full_view`，不会为了让命令成功把窗口唤出来。
-
-唯一例外是窗口**已被关闭**（应用还在运行，但没有可用主窗口）：CLI 会通过
-文件 → 打开应用把窗口恢复出来，并在按下菜单前记住前台应用，窗口一出现就把它
-切回去。
+例外路径只有两类：窗口**已被关闭**（应用还在运行，但没有可用主窗口）时，CLI 会通过
+文件 → 打开应用把窗口恢复出来；显式加 `--rename` 时 Gemini 会弹内联编辑器。这两条
+路径都可能让 Gemini 露头，CLI 会在操作后尝试把原前台应用切回；受 macOS 14+ 协作激活
+限制，「切回」是尽力而为，不保证瞬时完成。原本隐藏的窗口会再次隐藏。
 
 实测：一次完整的「新建对话 → 发消息 → 等回复并取回」流程，
 以 5ms 间隔采样 2314 次前台应用，Gemini 成为前台 **0 次**；窗口叠放顺序同样 0 次变化。
@@ -128,6 +126,13 @@ Gemini 会自动给对话起标题，并在回复完成后**再改写一次**（
   写结构化回执。只有该目录已在对应对话里被加成 Connected Folder 才会生效，
   否则自动回退到界面提取。反过来，只要 `poll` 发现了 outbox 文件就会优先消费它，
   `ax` 模式也不例外。
+
+### 任务记录
+
+`--no-wait` 派发后如果一直没人 `poll`，记录会停留在 `in_flight`。
+`tasks --reconcile` 找出超过 `--older-than`（默认 2h）没有更新的记录并标为 `abandoned`：
+默认只打印，加 `--apply` 才写盘，不删除任何文件，存在待消费 outbox 回执的记录会跳过。
+`abandoned` 只是台账状态，显式 `poll <taskId>` 仍会继续检查，取到结果后照常变成 `completed`。
 
 ### 并发
 
@@ -169,7 +174,8 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 
 | 操作 | 耗时 |
 | --- | --- |
-| `read --chat` | 0.16s |
+| `read --chat`（当前对话） | 0.16s |
+| `read --chat`（切换到另一对话） | 约 3s（侧栏按压 + 标题验证） |
 | `ask --create --no-wait` | 2.9s |
 | `ask`（已有对话，同步等到回复） | 15–18s（其中任务本身 12–15s） |
 | `chats`（最近 100 条） | 0.57s |
@@ -178,7 +184,7 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 ## 开发
 
 ```bash
-./scripts/check.sh    # 50 项离线单测，不碰真实 Gemini
+./scripts/check.sh    # 65 项离线单测，不碰真实 Gemini
 ```
 
 仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。

@@ -75,7 +75,7 @@ gemini-desktop poll <taskId> --wait --timeout 600 --out /abs/path/to/reply.md --
 
 在支持后台命令的 harness 里，把 `poll --wait` 直接放后台跑；不要前台重复执行同一个 `ask`。
 
-**不抢前台焦点是硬要求**：所有 UI 操作都走 Accessibility（`AXValue` 注入 + `AXPress`），不激活 `Gemini.app`、不移动真鼠标；窗口若原本隐藏会保持隐藏。CLI 内置 `focus_guard` 兜底——万一某次操作把 Gemini 提到前台，会自动把原前台应用切回去。实测一次完整的「新建对话 → 发消息 → 取回回复」流程，以 5ms 间隔采样 2314 次前台应用，Gemini 成为前台 0 次。
+**常规操作不抢前台焦点是硬要求**：所有 UI 操作都走 Accessibility（`AXValue` 注入 + `AXPress`），不激活 `Gemini.app`、不移动真鼠标；窗口若原本隐藏会保持隐藏。例外只有关闭窗口后的恢复和显式 `--rename`，这两条路径可能让 Gemini 露头，`focus_guard` 会尝试把原前台应用切回；受 macOS 14+ 协作激活限制，切回是尽力而为。实测一次完整的「新建对话 → 发消息 → 取回回复」流程，以 5ms 间隔采样 2314 次前台应用，Gemini 成为前台 0 次。
 
 注意：不要用 `lsappinfo` 子进程做高频前台采样，会因大量并发子进程产生假阳性；用 NSWorkspace 的 `frontmostApplication` 才可靠。
 
@@ -94,6 +94,8 @@ gemini-desktop model --clear-default --json    # 取消默认模型约束
 ```bash
 gemini-desktop read --chat "二脑审阅" --json   # 读取指定对话全文、busy 状态与确认卡片
 gemini-desktop tasks --limit 20 --json         # 查看本机近期派发的任务记录
+gemini-desktop tasks --status in_flight --json # 只看仍在进行中的任务
+gemini-desktop tasks --reconcile               # 列出需清理的陈旧 in_flight（dry-run；--apply 写盘）
 ```
 
 ## 退出码与异常处置
@@ -102,7 +104,7 @@ gemini-desktop tasks --limit 20 --json         # 查看本机近期派发的任�
 | --- | --- | --- |
 | `0` | `completed` / 已入队 | 正常读取 `reply` 或 `taskId`。 |
 | `1` | `timeout` / 单次 `poll` 时仍在生成 | Gemini 仍在生成，或模型没输出哨兵且尚未达到稳定门槛（无哨兵时最长需 12–25 秒）。非阻塞的单次 `poll <taskId>` 在任务仍 `in_flight` 时也返回 1。**不要重发新单**，直接 `gemini-desktop poll <taskId> --wait` 续接。超时结果里若带 `lastLookupError` / `lastSeenTitles`，说明是找不到对话而非生成慢，按这两个字段核对标题；若 `lastLookupError == "ax_tree_truncated"`，是对话太长、AX 树仍被截断，换新对话继续，不要反复重试。 |
-| `2` | `ax_not_trusted` / `screen_locked` / `gemini_not_running` / `app_hidden` / `app_not_full_view` / 参数错误 | 按 `error` 字段修复前置条件（亮屏、拉起 App、补辅助功能权限或核对 `--chat` 精确标题）。`app_hidden` / `app_not_full_view` 表示 Gemini 窗口被隐藏或不是全尺寸：CLI 不会为了成功把窗口唤到前台，先点一下菜单栏的 Gemini 让窗口出现，再重试。若窗口是被关闭的（应用仍在运行），CLI 会自动恢复窗口并立刻把前台还给原应用。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可。 |
+| `2` | `ax_not_trusted` / `screen_locked` / `gemini_not_running` / `app_hidden` / `app_not_full_view` / 参数错误 | 按 `error` 字段修复前置条件（亮屏、拉起 App、补辅助功能权限或核对 `--chat` 精确标题）。`app_hidden` / `app_not_full_view` 表示 Gemini 窗口被隐藏或不是全尺寸：CLI 不会为了成功把窗口唤到前台，先点一下菜单栏的 Gemini 让窗口出现，再重试。若窗口是被关闭的（应用仍在运行），CLI 会自动恢复窗口并尝试把前台还给原应用（受系统协作激活限制，best-effort）。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可。 |
 | `3` | `needs_attention` | `Gemini.app` 弹出了人工确认/权限卡片，或 **澄清提问卡**（`confirmationCard: "clarifying_questions"`，Task 模式常主动追问范围/交付方式）；停下来提示用户在 `Gemini.app` 选完并提交，之后再 `gemini-desktop poll <taskId> --wait` 接回结果（或一开始加 `--wait-attention`）。要减少追问，提示词开头写明「不要提问、直接给结论」。 |
 | `4` | `chat_busy` | 目标对话正在生成（仅传 `--fail-if-busy` 时立即返回；默认会等最多 60s 空闲再发）。 |
 

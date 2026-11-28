@@ -76,23 +76,24 @@ def is_generating_status(text: str) -> bool:
     return "Generating your response" in text or "正在生成回答" in text
 
 
-def is_chrome_text(text: str) -> bool:
+def is_chrome_text(text: str, *, allow_greeting: bool = True) -> bool:
     """True for UI chrome or the empty-chat greeting, which must never enter the transcript.
 
     The greeting is matched by its full signature on purpose: filtering every line that
     starts with "Hi " silently dropped legitimate reply paragraphs such as "Hi Alice,".
-    The greeting phrases only count in short text: a long reply that merely quotes them
-    (an audit report discussing this very filter, for instance) is content, and dropping
-    it loses the DONE sentinel with it.
+    Callers pass allow_greeting=False once the conversation holds real content: a reply
+    that merely quotes the greeting (an audit report about this filter, for instance) is
+    content, and dropping it loses the DONE sentinel with it.
     """
     if not text or text in CHROME_TEXTS:
         return True
-    if len(text) > 200:
+    if not allow_greeting or len(text) > 120 or "\n" in text:
         return False
+    lowered = text.lower()
     return (
         text.endswith("，想聊点什么？")
-        or "what’s on your mind?" in text
-        or "what's on your mind?" in text
+        or "what’s on your mind?" in lowered
+        or "what's on your mind?" in lowered
     )
 
 CONFIRMATION_CARD_IDS = (
@@ -162,6 +163,24 @@ def normalize_window_title(raw: str) -> str:
         if text.startswith(prefix):
             return text[len(prefix):].strip()
     return text
+
+
+def normalize_title_text(title: str) -> str:
+    """Collapse whitespace and strip the quotes Gemini wraps around multi-line auto titles."""
+    collapsed = re.sub(r"\s+", " ", title or "").strip()
+    return collapsed.strip("\"'`“”‘’「」『』").strip()
+
+
+def titles_equal(a: str, b: str) -> bool:
+    """Normalized title equality; an empty title never matches anything."""
+    na = normalize_title_text(a)
+    return bool(na) and na == normalize_title_text(b)
+
+
+def title_starts_with(title: str, prefix: str) -> bool:
+    """Normalized prefix test for sidebar labels Gemini truncated with an ellipsis."""
+    np = normalize_title_text(prefix)
+    return bool(np) and normalize_title_text(title).startswith(np)
 
 
 def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
@@ -721,8 +740,8 @@ class MacOSAXBridge:
                         )
                         if btn is not None:
                             try:
-                                if self.perform_action(btn, "AXPress") == 0:
-                                    closed = True
+                                self.perform_action(btn, "AXPress")
+                                closed = True
                             finally:
                                 self.cf.CFRelease(btn)
             finally:
@@ -954,8 +973,9 @@ class MacOSAXBridge:
                     if open_item is None:
                         return False, False
                     try:
-                        if self.perform_action(open_item, "AXPress") != 0:
-                            return False, False
+                        # Menu presses can report a non-zero code while still working; the
+                        # window poll after this block decides whether the app was restored.
+                        self.perform_action(open_item, "AXPress")
                     finally:
                         self.cf.CFRelease(open_item)
                 finally:
@@ -1071,7 +1091,9 @@ class MacOSAXBridge:
                 if btn is None:
                     continue
                 desc = self._get_str(btn, "AXDescription").strip()
-                title_attr = self._get_str(btn, "AXTitle").strip()
+                # Rows carry the label in AXDescription here; reading AXTitle too costs one
+                # cross-process IPC per row for a value that is almost always empty.
+                title_attr = self._get_str(btn, "AXTitle").strip() if not desc else ""
                 raw = desc or title_attr
                 if not raw:
                     self.cf.CFRelease(btn)
@@ -1181,7 +1203,7 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
-    def _press_menubar_conversation(self, app_el: int, target_title: str) -> bool:
+    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
             return False
@@ -1204,7 +1226,9 @@ class MacOSAXBridge:
                 if item is None:
                     return False
                 try:
-                    return self.perform_action(item, "AXPress") == 0
+                    # AXMenuItem presses can report a non-zero code while still switching;
+                    # only an observed title change counts.
+                    return self._press_and_confirm_title(pid, item, target_title, timeout_s=0.8)
                 finally:
                     self.cf.CFRelease(item)
             finally:
@@ -1212,7 +1236,7 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(mb)
 
-    def _search_and_open_conversation(self, app_el: int, win_el: int, target_title: str) -> bool:
+    def _search_and_open_conversation(self, app_el: int, pid: int, win_el: int, target_title: str) -> bool:
         def _find_search_field() -> int | None:
             wins_ref = self._copy_attr(app_el, "AXWindows")
             if wins_ref:
@@ -1248,8 +1272,9 @@ class MacOSAXBridge:
             if search_btn is None:
                 return False
             try:
-                if self.perform_action(search_btn, "AXPress") != 0:
-                    return False
+                # The overlay opening is verified by polling for its field below; the AX
+                # return code for this toolbar button is not a reliable gate.
+                self.perform_action(search_btn, "AXPress")
             finally:
                 self.cf.CFRelease(search_btn)
 
@@ -1361,7 +1386,7 @@ class MacOSAXBridge:
                     hit = self._find_element(win_el, _is_match, skip_outline=False, max_depth=14, max_nodes=900)
                 if hit is not None:
                     try:
-                        if self.perform_action(hit, "AXPress") == 0:
+                        if self._press_and_confirm_title(pid, hit, target_title, timeout_s=0.8):
                             return True
                     finally:
                         self.cf.CFRelease(hit)
@@ -1372,6 +1397,43 @@ class MacOSAXBridge:
             if not _close_search():
                 print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
+
+    def _press_and_confirm_title(
+        self,
+        pid: int,
+        el: int,
+        target: str,
+        *,
+        expected_prefix: str = "",
+        timeout_s: float = 0.8,
+        title_reader: Callable[[], str | None] | None = None,
+    ) -> bool:
+        """Press a SwiftUI control and judge success by the window title, not the AX return code.
+
+        Sidebar rows in this build report -25205 ("action unsupported") while still switching,
+        so the return code cannot gate the flow. A prefix that was already present before the
+        press proves nothing either; only a title change counts as a successful switch.
+        """
+        read = title_reader or (lambda: self.get_window_title(pid))
+        title_before = read()
+        try:
+            self.perform_action(el, "AXPress")
+        except Exception:
+            pass
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while time.monotonic() < deadline:
+            cur = read()
+            if cur:
+                if titles_equal(cur, target):
+                    return True
+                if (
+                    expected_prefix
+                    and title_starts_with(cur, expected_prefix)
+                    and not title_starts_with(title_before or "", expected_prefix)
+                ):
+                    return True
+            time.sleep(0.05)
+        return False
 
     def open_conversation(
         self,
@@ -1390,7 +1452,7 @@ class MacOSAXBridge:
             return False, "no_main_window"
 
         cur = self.get_window_title(pid)
-        if cur == target:
+        if titles_equal(cur or "", target):
             return True, "already_open"
 
         # Switching conversations presses UI; a hidden or minimised window would be
@@ -1413,14 +1475,16 @@ class MacOSAXBridge:
                             # SwiftUI row buttons report -25205 (action unsupported) even though
                             # the press does switch the conversation. Trusting the return code
                             # made every open fall through to the slow menu-bar path.
-                            self.perform_action(btn, "AXPress")
-                            deadline = time.monotonic() + 0.8
-                            while time.monotonic() < deadline:
-                                cur = self.get_window_title(pid)
-                                if cur == target or (expected_prefix and cur.startswith(expected_prefix)):
-                                    return True
-                                time.sleep(0.05)
-                            return False
+                            # Do not read AXTitle from the retained window handle: after a
+                            # conversation switch Gemini replaces the window element, and the
+                            # old handle keeps reporting the previous title forever (verified
+                            # live), which made every sidebar press look like a failure.
+                            return self._press_and_confirm_title(
+                                pid,
+                                btn,
+                                target,
+                                expected_prefix=expected_prefix,
+                            )
 
                         def _try_press_in_batch(
                             batch: list[tuple[int, dict[str, Any]]],
@@ -1466,12 +1530,14 @@ class MacOSAXBridge:
                     finally:
                         self.cf.CFRelease(outline)
 
-                if not method:
-                    if self._press_menubar_conversation(app_el, target):
+                # The menu-bar and search fallbacks cost seconds; alias candidates before
+                # the last one run with deep=False so a stale title cannot pay that price.
+                if deep and not method:
+                    if self._press_menubar_conversation(app_el, pid, target):
                         method = "menubar"
 
-                if not method:
-                    if self._search_and_open_conversation(app_el, win, target):
+                if deep and not method:
+                    if self._search_and_open_conversation(app_el, pid, win, target):
                         method = "search"
             finally:
                 self.cf.CFRelease(win)
@@ -1484,11 +1550,11 @@ class MacOSAXBridge:
         deadline = time.monotonic() + max(0.5, timeout_s)
         while time.monotonic() < deadline:
             cur_after = self.get_window_title(pid)
-            if cur_after == target:
+            if cur_after and titles_equal(cur_after, target):
                 return True, method
             if method == "sidebar_ellipsis" and cur_after:
-                stem = cur_after.rstrip("….").strip()
-                if len(stem) >= 10 and target.startswith(stem):
+                stem = normalize_title_text(cur_after).rstrip("….").strip()
+                if len(stem) >= 10 and title_starts_with(target, stem):
                     return True, method
             time.sleep(0.08)
         return False, "title_verification_failed"
@@ -1547,6 +1613,28 @@ class MacOSAXBridge:
             return True
         return False
 
+    def _press_send_button(self, win_el: int, timeout_s: float = 1.5) -> bool:
+        """Find the enabled send button and press it exactly once.
+
+        This app's SwiftUI buttons report -25205/-25204 while still performing their action,
+        so the return code is not trusted. Retrying on a non-zero code risked sending the
+        same prompt several times; submission is confirmed by the composer/stop-button checks
+        in write_prompt_and_submit instead of by re-pressing.
+        """
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        while time.monotonic() < deadline:
+            btn = self._find_element(win_el, self._is_send_button, skip_outline=True, max_depth=14)
+            if btn is not None:
+                try:
+                    self.perform_action(btn, "AXPress")
+                except Exception:
+                    pass
+                finally:
+                    self.cf.CFRelease(btn)
+                return True
+            time.sleep(0.05)
+        return False
+
     def write_prompt_and_submit(self, pid: int, prompt_text: str) -> tuple[bool, str]:
         """Inject prompt directly via AXValue and press submit without touching clipboard or focus.
 
@@ -1587,21 +1675,9 @@ class MacOSAXBridge:
                 finally:
                     self.cf.CFRelease(ta)
 
-                # Wait up to 1.5s for send button to become enabled
-                sent = False
-                btn_deadline = time.monotonic() + 1.5
-                while time.monotonic() < btn_deadline:
-                    btn = self._find_element(win, self._is_send_button, skip_outline=True, max_depth=14)
-                    if btn is not None:
-                        try:
-                            if self.perform_action(btn, "AXPress") == 0:
-                                sent = True
-                                break
-                        finally:
-                            self.cf.CFRelease(btn)
-                    time.sleep(0.05)
-
-                if not sent:
+                # Wait up to 1.5s for the send button to appear, then press it exactly once.
+                # A second press after a dishonest error code would send the prompt twice.
+                if not self._press_send_button(win):
                     return False, "send_button_not_found_or_disabled"
 
                 # Confirm submission took effect (allow up to 5s for large prompts to clear composer)
@@ -1630,9 +1706,10 @@ class MacOSAXBridge:
 
     def press_new_chat(self, pid: int, timeout_s: float = 2.0, allow_menu: bool = True) -> bool:
         app_el = self._app_el(pid)
+        started = time.monotonic()
         try:
             win = self._find_main_window(app_el)
-            triggered = False
+            pressed_button = False
             if win is not None:
                 try:
                     btn = self._find_element(
@@ -1652,13 +1729,27 @@ class MacOSAXBridge:
                         try:
                             if not self._get_bool(btn, "AXEnabled", True):
                                 return True
-                            triggered = self.perform_action(btn, "AXPress") == 0
+                            self.perform_action(btn, "AXPress")
+                            pressed_button = True
                         finally:
                             self.cf.CFRelease(btn)
                 finally:
                     self.cf.CFRelease(win)
 
-            if not triggered and allow_menu:
+            def _new_chat_visible() -> bool:
+                return self.get_window_title(pid) in NEW_CHAT_TITLES
+
+            if pressed_button:
+                # The toolbar button can report -25204 while the chat did open; give the UI
+                # a short window to show it before paying for the menu-bar fallback.
+                probe_deadline = min(started + timeout_s, time.monotonic() + 0.8)
+                while time.monotonic() < probe_deadline:
+                    if _new_chat_visible():
+                        return True
+                    time.sleep(0.06)
+
+            attempted = pressed_button
+            if not _new_chat_visible() and allow_menu:
                 # Task mode has no sidebar, so the menu item is the only way to start a chat.
                 # It restores the window when Gemini is not in full view, which activates the
                 # app; only press it after the read-only preflight says the window is already there.
@@ -1678,20 +1769,20 @@ class MacOSAXBridge:
                             try:
                                 if not self._get_bool(item, "AXEnabled", True):
                                     return True
-                                triggered = self.perform_action(item, "AXPress") == 0
+                                self.perform_action(item, "AXPress")
+                                attempted = True
                             finally:
                                 self.cf.CFRelease(item)
                     finally:
                         self.cf.CFRelease(mb)
-            if not triggered:
+            if not attempted:
                 return False
         finally:
             self.cf.CFRelease(app_el)
 
-        deadline = time.monotonic() + timeout_s
+        deadline = started + timeout_s
         while time.monotonic() < deadline:
-            title = self.get_window_title(pid)
-            if title in NEW_CHAT_TITLES:
+            if self.get_window_title(pid) in NEW_CHAT_TITLES:
                 return True
             time.sleep(0.06)
         return self.get_window_title(pid) in NEW_CHAT_TITLES
@@ -1744,8 +1835,8 @@ class MacOSAXBridge:
                 if btn is None:
                     return False
                 try:
-                    if self.perform_action(btn, "AXPress") != 0:
-                        return False
+                    # Non-zero AX codes are common for presses that work; the poll below decides.
+                    self.perform_action(btn, "AXPress")
                 finally:
                     self.cf.CFRelease(btn)
 
@@ -1965,8 +2056,8 @@ class MacOSAXBridge:
                             matched_item = name_matches[0]
 
                         if matched_item is not None:
-                            if self.perform_action(matched_item, "AXPress") != 0:
-                                return False, "folder_item_press_failed"
+                            # The chip poll below is the judge; the AX return code is not.
+                            self.perform_action(matched_item, "AXPress")
                             chip_deadline = time.monotonic() + 1.5
                             while time.monotonic() < chip_deadline:
                                 if self._has_folder_chip(win, target_dir, target_name):
@@ -2074,8 +2165,8 @@ class MacOSAXBridge:
                         return False, current_title
 
                     try:
-                        if self.perform_action(rename_item, "AXPress") != 0:
-                            return False, current_title
+                        # The rename dialog poll below is the judge, not the AX return code.
+                        self.perform_action(rename_item, "AXPress")
                     finally:
                         self.cf.CFRelease(rename_item)
                         if menu_el is not None:
@@ -2272,7 +2363,12 @@ class MacOSAXBridge:
                             break
 
                 if role == "AXGroup" and not confirmation_card:
-                    if any(marker in desc for marker in CLARIFYING_CARD_MARKERS):
+                    flat_desc = desc.strip()
+                    # Start-anchored: a reply that merely discusses the phrase must not turn
+                    # into an exit-code-3 confirmation request.
+                    if len(flat_desc) <= 300 and any(
+                        flat_desc.startswith(marker) for marker in CLARIFYING_CARD_MARKERS
+                    ):
                         confirmation_card = "clarifying_questions"
 
                 if role == "AXButton" and not busy and self._is_stop_element(el, role):
@@ -2303,7 +2399,16 @@ class MacOSAXBridge:
                     else:
                         val = ax_val or desc or title
                     val_s = (val or "").strip()
-                    if not is_chrome_text(val_s):
+                    # The welcome greeting only exists in an empty chat. Once there is any
+                    # transcript chunk, a stop button, or a copy button, identical text is
+                    # the reply itself (audits quote these strings) and must be kept.
+                    allow_greeting = (
+                        win_title in NEW_CHAT_TITLES
+                        and not chunks
+                        and not busy
+                        and not has_copy
+                    )
+                    if not is_chrome_text(val_s, allow_greeting=allow_greeting):
                         if is_generating_status(val_s):
                             busy = True
                         if not chunks or chunks[-1] != val_s:

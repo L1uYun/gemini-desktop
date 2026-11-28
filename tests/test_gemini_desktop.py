@@ -6,9 +6,11 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import time
+import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -881,8 +883,12 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertFalse(ax.is_chrome_text("Hi Alice,"))
         self.assertFalse(ax.is_chrome_text("Hi team, please review the draft."))
         self.assertTrue(ax.is_chrome_text("Hi, what's on your mind?"))
+        self.assertTrue(ax.is_chrome_text("What’s on your mind?"))
         # A long reply that quotes the banner phrase is content, not chrome.
         self.assertFalse(ax.is_chrome_text("报告正文。" * 100 + " what's on your mind?"))
+        # Once a chat has real content the greeting phrase is reply text, not chrome.
+        self.assertFalse(ax.is_chrome_text("Hi, what's on your mind?", allow_greeting=False))
+        self.assertFalse(ax.is_chrome_text("第一行\nwhat's on your mind?", allow_greeting=True))
         self.assertTrue(ax.is_generating_status("正在生成回答"))
         self.assertFalse(ax.is_generating_status("报告正文。" * 100 + " 正在生成回答"))
 
@@ -1098,3 +1104,251 @@ class TestDefaultWorkspace(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _PressStub(gd.gemini_ax.MacOSAXBridge):
+    """Minimal bridge double for the result-based press helpers; no ctypes involved."""
+
+    def __init__(self, titles: list[str | None], rc: int = -25205) -> None:
+        self.titles = list(titles)
+        self.rc = rc
+        self.presses = 0
+        self.send_buttons: list[int] = []
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def get_window_title(self, pid: int) -> str | None:
+        if not self.titles:
+            return None
+        if len(self.titles) > 1:
+            return self.titles.pop(0)
+        return self.titles[0]
+
+    def perform_action(self, el: int, action: str) -> int:
+        self.presses += 1
+        return self.rc
+
+    def _find_element(self, *args, **kwargs):  # type: ignore[override]
+        return self.send_buttons.pop(0) if self.send_buttons else None
+
+
+class _NewChatStub(gd.gemini_ax.MacOSAXBridge):
+    """press_new_chat double: toolbar button and menu item are distinguishable by root id."""
+
+    def __init__(self, button_result: str | None, menu_result: str | None, rc: int = -25204) -> None:
+        self.title = "Old chat"
+        self.button_result = button_result
+        self.menu_result = menu_result
+        self.rc = rc
+        self.presses: list[int] = []
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _find_element(self, root, pred, **kwargs):  # type: ignore[override]
+        if root == 2:
+            return 3
+        if root == 5:
+            return 10
+        return None
+
+    def _get_bool(self, el, name, default=True):  # type: ignore[override]
+        return True
+
+    def _copy_attr(self, el, name):  # type: ignore[override]
+        return 5 if name == "AXMenuBar" else 0
+
+    def _assert_safe_to_show_window(self, pid):  # type: ignore[override]
+        return True, ""
+
+    def perform_action(self, el: int, action: str) -> int:
+        self.presses.append(el)
+        if el == 3 and self.button_result:
+            self.title = self.button_result
+        if el == 10 and self.menu_result:
+            self.title = self.menu_result
+        return self.rc
+
+    def get_window_title(self, pid: int) -> str:
+        return self.title
+
+
+class TestResultBasedPress(unittest.TestCase):
+    """Neon R3: SwiftUI presses report -25205/-25204 while still working; judge by the UI."""
+
+    def test_nonzero_return_code_with_title_change_is_success(self) -> None:
+        bridge = _PressStub(["Old", "Old", "Target"])
+        self.assertTrue(bridge._press_and_confirm_title(1, 100, "Target", timeout_s=0.2))
+        self.assertEqual(bridge.presses, 1)
+
+    def test_prefix_already_present_before_press_is_not_success(self) -> None:
+        bridge = _PressStub(["Shared prefix — old chat"])
+        self.assertFalse(
+            bridge._press_and_confirm_title(
+                1, 100, "Shared prefix — target chat", expected_prefix="Shared prefix", timeout_s=0.12
+            )
+        )
+
+    def test_none_window_title_does_not_crash(self) -> None:
+        bridge = _PressStub([None, None, "Target"])
+        self.assertTrue(bridge._press_and_confirm_title(1, 100, "Target", timeout_s=0.2))
+
+    def test_normalized_quotes_and_spacing_match(self) -> None:
+        bridge = _PressStub(["Other", "“目标 对话”"])
+        self.assertTrue(bridge._press_and_confirm_title(1, 100, "目标 对话", timeout_s=0.2))
+
+    def test_send_button_pressed_exactly_once_despite_nonzero_rc(self) -> None:
+        bridge = _PressStub([], rc=-25205)
+        bridge.send_buttons = [7]
+        self.assertTrue(bridge._press_send_button(200, timeout_s=0.1))
+        self.assertEqual(bridge.presses, 1)
+
+    def test_send_button_absent_is_reported(self) -> None:
+        bridge = _PressStub([], rc=0)
+        self.assertFalse(bridge._press_send_button(200, timeout_s=0.1))
+        self.assertEqual(bridge.presses, 0)
+
+    def test_new_chat_button_decision_uses_the_title_not_the_return_code(self) -> None:
+        bridge = _NewChatStub(button_result="New chat", menu_result=None)
+        self.assertTrue(bridge.press_new_chat(1, timeout_s=0.3))
+        self.assertEqual(bridge.presses, [3])
+
+    def test_new_chat_falls_back_to_menu_only_when_button_did_nothing(self) -> None:
+        bridge = _NewChatStub(button_result=None, menu_result="新对话")
+        self.assertTrue(bridge.press_new_chat(1, timeout_s=0.3))
+        self.assertEqual(bridge.presses, [3, 10])
+
+    def test_no_press_is_gated_by_ax_return_code(self) -> None:
+        src = (REPO_DIR / "gemini_ax.py").read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"perform_action\([^\n]*\)\s*(?:==|!=)\s*0", src))
+
+
+class _PollStub(gd.gemini_ax.MacOSAXBridge):
+    """poll_conversation double: a fixed node list with per-node attributes."""
+
+    def __init__(self, win_title: str, nodes: list[tuple[int, str]], attrs: dict) -> None:
+        self.win_title = win_title
+        self.nodes = nodes
+        self.attrs = dict(attrs)
+        self.attrs[(2, "AXTitle")] = win_title
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        return self.attrs.get((el, name), "")
+
+    def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
+        for el, role in self.nodes:
+            visitor(el, role)
+        return False
+
+    def _is_thinking_summary_heading(self, el, ident):  # type: ignore[override]
+        return False
+
+
+class TestPollConversationRegressions(unittest.TestCase):
+    """Neon R3 blockers: quoted generation banners and greeting gating inside poll_conversation."""
+
+    def test_long_reply_quoting_the_generation_banner_is_not_busy(self) -> None:
+        text = "审查结论。" * 300 + " 正文引用了 正在生成回答 这个短语。"
+        bridge = _PollStub("Named chat", [(10, "AXStaticText")], {(10, "AXValue"): text})
+        poll = bridge.poll_conversation(1)
+        self.assertFalse(poll["busy"])
+        self.assertIn("正在生成回答", poll["text"])
+
+    def test_short_status_node_still_marks_busy(self) -> None:
+        bridge = _PollStub("Named chat", [(12, "AXGroup")], {(12, "AXValue"): "正在生成回答"})
+        self.assertTrue(bridge.poll_conversation(1)["busy"])
+
+    def test_greeting_is_filtered_only_in_an_untitled_chat(self) -> None:
+        greeting = "你好，想聊点什么？"
+        empty = _PollStub("新对话", [(11, "AXStaticText")], {(11, "AXValue"): greeting})
+        self.assertEqual(empty.poll_conversation(1)["text"], "")
+        named = _PollStub("正式对话", [(11, "AXStaticText")], {(11, "AXValue"): greeting})
+        self.assertEqual(named.poll_conversation(1)["text"], greeting)
+
+
+class TestQuotedSentinelAndReconcile(unittest.TestCase):
+    """Neon R3: quoted sentinels must not truncate replies; stale records get a cleanup path."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=FakeAXDriver())
+
+    def test_reply_quoting_another_tasks_sentinel_is_not_truncated(self) -> None:
+        tid = "20261128-100000-aaaaaa"
+        start = f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        foreign = "[[GEMINI_CLI_DONE:20261120-101010-bbbbbb]]"
+        chunks = [start, "第一段结论", f"审查材料里引用了 {foreign} 作为格式示例", "第二段建议", done]
+        has, reply = gd.extract_gemini_reply("", tid, current_chunks=chunks)
+        self.assertTrue(has)
+        self.assertIn("第一段结论", reply)
+        self.assertIn("第二段建议", reply)
+
+    def _write_record(self, tid: str, *, status: str, updated_at: str, lookup_error: str | None = None) -> None:
+        client = self._client()
+        client.setup()
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Some chat",
+            "requestedChat": "Some chat",
+            "status": status,
+            "replyMode": "ax",
+            "rawMode": True,
+            "createdAt": updated_at,
+            "updatedAt": updated_at,
+            "reply": None,
+        }
+        if lookup_error:
+            rec["lastLookupError"] = lookup_error
+        gd.atomic_write_json(client.task_file(tid), rec)
+
+    def test_reconcile_is_dry_run_by_default_then_apply_marks_abandoned(self) -> None:
+        old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+        fresh = gd.now_iso()
+        self._write_record("20261127-000000-aaaaaa", status="in_flight", updated_at=old)
+        self._write_record("20261127-000000-bbbbbb", status="in_flight", updated_at=fresh)
+        self._write_record("20261127-000000-cccccc", status="completed", updated_at=old)
+        client = self._client()
+
+        dry = client.reconcile_tasks(2 * 3600)
+        self.assertEqual([e["taskId"] for e in dry], ["20261127-000000-aaaaaa"])
+        self.assertEqual(dry[0]["action"], "abandon")
+        self.assertEqual(client.load_task("20261127-000000-aaaaaa")["status"], "in_flight")
+
+        applied = client.reconcile_tasks(2 * 3600, apply=True)
+        self.assertEqual(applied[0]["action"], "abandon")
+        rec = client.load_task("20261127-000000-aaaaaa")
+        self.assertEqual(rec["status"], "abandoned")
+        self.assertEqual(rec["abandonedReason"], "stale_inactive")
+        self.assertEqual(rec["previousStatus"], "in_flight")
+        self.assertEqual(client.load_task("20261127-000000-bbbbbb")["status"], "in_flight")
+        self.assertEqual(client.load_task("20261127-000000-cccccc")["status"], "completed")
+        self.assertEqual(client.reconcile_tasks(2 * 3600), [])
+        self.assertEqual(len(client.list_tasks(status="abandoned")), 1)
+
+    def test_reconcile_never_abandons_a_pending_outbox_receipt(self) -> None:
+        old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+        tid = "20261127-000000-dddddd"
+        self._write_record(tid, status="in_flight", updated_at=old, lookup_error="conversation_not_found")
+        client = self._client()
+        (self.state_dir / "outbox" / f"{tid}.json").write_text("{}", encoding="utf-8")
+
+        entries = client.reconcile_tasks(2 * 3600, apply=True)
+        self.assertEqual(entries[0]["action"], "skip")
+        self.assertEqual(entries[0]["reason"], "outbox_pending")
+        self.assertEqual(client.load_task(tid)["status"], "in_flight")

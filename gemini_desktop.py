@@ -391,7 +391,12 @@ def extract_gemini_reply(
         if not raw_mode:
             for idx, ch in enumerate(chunks):
                 for m in any_done_re.finditer(ch):
-                    if m.group(0) != done_marker:
+                    if m.group(0) == done_marker:
+                        continue
+                    # Another task's real sentinel only marks a turn boundary when it precedes
+                    # this task's start marker. After it, the text is our own reply quoting an
+                    # id (audits do exactly that), and cutting there would truncate the reply.
+                    if last_start_idx == -1 or idx < last_start_idx:
                         cut_idx = max(cut_idx, idx + 1)
 
         baseline_already_passed = (
@@ -850,16 +855,18 @@ class GeminiDesktopClient:
             raise GeminiCLIError("corrupt_task_record", f"Corrupt task file: {path}")
         return data
 
-    def list_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
+    def list_tasks(self, limit: int = 30, status: str | None = None) -> list[dict[str, Any]]:
         self.setup()
         items: list[dict[str, Any]] = []
         paths = sorted((self.state_dir / "tasks").glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        for path in paths[:limit]:
+        for path in paths:
+            if len(items) >= limit:
+                break
             if path.name.startswith(".") or path.is_symlink():
                 continue
             try:
                 rec = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
-                if isinstance(rec, dict):
+                if isinstance(rec, dict) and (status is None or rec.get("status") == status):
                     items.append(
                         {
                             "taskId": rec.get("taskId"),
@@ -874,6 +881,67 @@ class GeminiDesktopClient:
             except Exception:
                 continue
         return items
+
+    def reconcile_tasks(self, older_than_s: float, apply: bool = False) -> list[dict[str, Any]]:
+        """Mark stale in-flight records abandoned; never deletes and never touches other states.
+
+        'abandoned' is bookkeeping only: an explicit `poll <taskId>` still checks the chat and
+        can complete the task, because check_task_once only short-circuits on completed records.
+        A pending outbox receipt is never abandoned; the next poll consumes it instead.
+        """
+        self.setup()
+        now = datetime.now(timezone.utc)
+        out: list[dict[str, Any]] = []
+        for path in sorted((self.state_dir / "tasks").glob("*.json")):
+            if path.name.startswith(".") or path.is_symlink():
+                continue
+            try:
+                rec = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get("status") != "in_flight":
+                continue
+            tid = str(rec.get("taskId") or "")
+            if not tid:
+                continue
+            stamp = rec.get("updatedAt") or rec.get("createdAt")
+            try:
+                when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                when = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+            age_s = (now - when).total_seconds()
+            if age_s < older_than_s:
+                continue
+            entry = {
+                "taskId": tid,
+                "chat": rec.get("chat"),
+                "updatedAt": stamp,
+                "ageSeconds": int(age_s),
+                "action": "abandon",
+                "reason": (
+                    "chat_deleted"
+                    if rec.get("lastLookupError") == "conversation_not_found"
+                    else "stale_inactive"
+                ),
+            }
+            outbox = self.state_dir / "outbox" / f"{tid}.json"
+            if outbox.exists() and not outbox.is_symlink():
+                entry["action"] = "skip"
+                entry["reason"] = "outbox_pending"
+            elif apply and entry["action"] == "abandon":
+                self.update_task(
+                    tid,
+                    {
+                        "status": "abandoned",
+                        "previousStatus": "in_flight",
+                        "abandonedAt": now_iso(),
+                        "abandonedReason": entry["reason"],
+                        "updatedAt": now_iso(),
+                    },
+                    base_record=rec,
+                )
+            out.append(entry)
+        return out
 
     def list_chats(self, include_menubar: bool = False, max_sidebar: int | None = None) -> dict[str, Any]:
         self.setup()
@@ -1949,28 +2017,22 @@ def _frontmost_app_pid() -> int | None:
 
 
 def _activate_app(pid: int) -> None:
+    """Restore the previous front app through the same retrying activation as window restore."""
     try:
-        subprocess.run(
-            [
-                "/usr/bin/osascript",
-                "-e",
-                f'tell application "System Events" to set frontmost of (first application process whose unix id is {pid}) to true',
-            ],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
+        gemini_ax.activate_pid(pid)
     except Exception:
         pass
 
 
 @contextmanager
 def focus_guard(drv: Any, pid: int) -> Iterator[None]:
-    """Never leave Gemini.app in the foreground; restore the pre-existing front app.
+    """Best-effort backstop against leaving Gemini.app in the foreground.
 
-    All UI work goes through Accessibility (no activation), so this is a backstop:
-    if an operation ever does raise Gemini, the previously frontmost app is
-    re-activated and a previously hidden Gemini window is hidden again.
+    Normal UI work goes through Accessibility and does not activate the app. The few
+    operations that can raise Gemini (restoring a closed window, explicit --rename) are
+    followed by a re-activation of the previous front app and a re-hide if Gemini was
+    hidden. macOS 14+ cooperative activation may delay or ignore that programmatic switch,
+    so immediate focus return is best-effort, not a hard guarantee.
     """
     try:
         was_hidden = bool(drv.is_hidden(pid))
@@ -2045,9 +2107,14 @@ def cmd_doctor(client: GeminiDesktopClient, as_json: bool) -> int:
     return EXIT_OK if ready else EXIT_ERROR
 
 
-def cmd_chats(client: GeminiDesktopClient, as_json: bool, include_all: bool = False) -> int:
+def cmd_chats(
+    client: GeminiDesktopClient,
+    as_json: bool,
+    include_all: bool = False,
+    limit: int = 100,
+) -> int:
     # A 700-row sidebar takes ~15s to walk; the default listing stops at 100 recent chats.
-    info = client.list_chats(include_menubar=include_all, max_sidebar=None if include_all else 100)
+    info = client.list_chats(include_menubar=include_all, max_sidebar=None if include_all else max(1, limit))
     if as_json:
         print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
     else:
@@ -2302,8 +2369,39 @@ def cmd_poll(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
     return EXIT_TIMEOUT
 
 
+def _parse_duration(text: str) -> float:
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhd])\s*", text or "")
+    if not m:
+        raise GeminiCLIError("invalid_duration", f"Invalid duration: {text!r} (use e.g. 30m, 2h, 1d)")
+    return float(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
 def cmd_tasks(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
-    items = client.list_tasks(limit=args.limit)
+    if args.reconcile:
+        older_than_s = _parse_duration(args.older_than)
+        entries = client.reconcile_tasks(older_than_s, apply=bool(args.apply))
+        res = {
+            "ok": True,
+            "dryRun": not args.apply,
+            "olderThan": args.older_than,
+            "wouldAbandon": sum(1 for e in entries if e["action"] == "abandon"),
+            "skipped": sum(1 for e in entries if e["action"] == "skip"),
+            "tasks": entries,
+        }
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            for e in entries:
+                flag = "ABANDONED" if args.apply and e["action"] == "abandon" else e["action"].upper()
+                print(
+                    f"{e['taskId']}  [{flag}:{e['reason']}]  age={e['ageSeconds']}s  chat={e.get('chat')!r}"
+                )
+            if not entries:
+                print("(nothing to reconcile)")
+            elif not args.apply:
+                print("dry-run: re-run with --apply to mark these records abandoned")
+        return EXIT_OK
+    items = client.list_tasks(limit=args.limit, status=args.status)
     if args.json:
         print(json.dumps({"ok": True, "tasks": items}, ensure_ascii=False, indent=2))
     else:
@@ -2331,6 +2429,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_chats = sub.add_parser("chats", help="List conversations in Gemini.app sidebar")
     p_chats.add_argument("--all", action="store_true", help="Scan full history (default listing stops at 100 recent chats; --all also reads menu bar history and is slower on large accounts)")
+    p_chats.add_argument("--limit", type=int, default=100, help="Maximum recent chats to read when --all is not set (default: 100)")
     p_chats.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_folders = sub.add_parser("folders", help="List bookmarked folders visible in Gemini.app")
@@ -2408,6 +2507,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tasks = sub.add_parser("tasks", help="List recent tasks recorded in state-dir")
     p_tasks.add_argument("--limit", type=int, default=30, help="Maximum number of tasks to show")
+    p_tasks.add_argument("--status", help="Only show tasks in this status (e.g. in_flight, completed, abandoned)")
+    p_tasks.add_argument("--reconcile", action="store_true", help="Find in-flight records idle longer than --older-than and mark them abandoned (dry-run unless --apply)")
+    p_tasks.add_argument("--older-than", default="2h", help="Idle threshold for --reconcile (default: 2h)")
+    p_tasks.add_argument("--apply", action="store_true", help="With --reconcile: actually write the abandoned status")
     p_tasks.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     return p
@@ -2424,7 +2527,7 @@ def main(argv: list[str] | None = None, *, ax_driver: Any = None) -> int:
         if args.cmd == "doctor":
             return cmd_doctor(client, as_json)
         if args.cmd == "chats":
-            return cmd_chats(client, as_json, include_all=bool(args.all))
+            return cmd_chats(client, as_json, include_all=bool(args.all), limit=args.limit)
         if args.cmd == "folders":
             return cmd_folders(client, as_json)
         if args.cmd == "model":
