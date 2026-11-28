@@ -240,6 +240,7 @@ def _ns_objc() -> dict[str, Any]:
         _NS_CACHE["sel_pid"] = objc.sel_registerName(b"processIdentifier")
         _NS_CACHE["sel_by_pid"] = objc.sel_registerName(b"runningApplicationWithProcessIdentifier:")
         _NS_CACHE["sel_activate"] = objc.sel_registerName(b"activateWithOptions:")
+        _NS_CACHE["sel_bundle_id"] = objc.sel_registerName(b"bundleIdentifier")
     return _NS_CACHE
 
 
@@ -284,21 +285,36 @@ def _force_front_pid(pid: int) -> bool:
         return False
 
 
+def _bundle_id_for_pid(pid: int) -> str | None:
+    """Bundle identifier of a running app, read in-process."""
+    try:
+        c = _ns_objc()
+        app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], int(pid))
+        if not app:
+            return None
+        raw = c["send_ptr"](app, c["sel_bundle_id"])
+        if not raw:
+            return None
+        cf, _, _ = _load_frameworks()
+        length = int(cf.CFStringGetLength(raw))
+        size = int(cf.CFStringGetMaximumSizeForEncoding(length, 0x08000100)) + 1
+        buf = ctypes.create_string_buffer(size)
+        if not cf.CFStringGetCString(raw, buf, size, 0x08000100):
+            return None
+        return buf.value.decode("utf-8", "replace")
+    except Exception:
+        return None
+
+
 def activate_pid(pid: int, settle_s: float = 0.25) -> bool:
     """Bring one application forward and verify it actually became frontmost.
 
-    Tries the public API first (NSApplicationActivateIgnoringOtherApps included; a plain
-    AllWindows call is ignored since macOS 14), then falls back to SkyLight when the
-    system's cooperative activation refuses the request.
+    macOS 14+ cooperative activation ignores NSRunningApplication.activateWithOptions:
+    from a background process while the user works elsewhere, and SkyLight's private
+    call is ignored in the same situations. LaunchServices (`open -b`) is honoured, so
+    it is the last resort; it costs one short-lived system process.
     """
     pid = int(pid)
-    try:
-        c = _ns_objc()
-        app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], pid)
-        if app:
-            c["send_bool_ulong"](app, c["sel_activate"], 3)
-    except Exception:
-        pass
 
     def _wait_front(seconds: float) -> bool:
         deadline = time.monotonic() + max(0.02, seconds)
@@ -308,10 +324,37 @@ def activate_pid(pid: int, settle_s: float = 0.25) -> bool:
             time.sleep(0.01)
         return False
 
-    if _wait_front(settle_s):
-        return True
-    if _force_front_pid(pid):
-        return _wait_front(settle_s)
+    # Cooperative activation is probabilistic: a request right after another app switch is
+    # often dropped even when an identical request a second later succeeds. Try the three
+    # mechanisms in turn for a short while instead of betting on the first one.
+    bundle_id = _bundle_id_for_pid(pid)
+    deadline = time.monotonic() + 1.2
+    while time.monotonic() < deadline:
+        try:
+            c = _ns_objc()
+            app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], pid)
+            if app:
+                c["send_bool_ulong"](app, c["sel_activate"], 3)
+        except Exception:
+            pass
+        if _wait_front(settle_s):
+            return True
+
+        if _force_front_pid(pid) and _wait_front(settle_s):
+            return True
+
+        if bundle_id:
+            try:
+                subprocess.run(
+                    ["/usr/bin/open", "-b", bundle_id],
+                    capture_output=True,
+                    timeout=3,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            if _wait_front(max(settle_s, 0.3)):
+                return True
     return False
 
 
