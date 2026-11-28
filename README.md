@@ -46,8 +46,9 @@ bash scripts/install.sh
    （macOS 锁屏期间系统会挂起辅助功能访问，CLI 会返回 `screen_locked`。）
 2. **系统设置 → 隐私与安全性 → 辅助功能** 里授权你调用它的终端应用。
    若从无终端环境运行，授权 `gemini-desktop doctor` 输出的 `tccPython` 那一项。
-3. 想把本地目录挂给 Gemini 读（`--workspace`），需要先在 Gemini 的「文件夹」菜单里
-   打开/收藏过该目录一次，用 `gemini-desktop folders` 可以核对。
+3. 想把本地目录挂给 Gemini 读写（`--workspace`），该目录要先在 Gemini 的「文件夹」菜单里出现过一次，
+   用 `gemini-desktop folders` 可以核对。传已收藏的根目录即可，子目录同样能访问；
+   挂载后 Gemini 可以读文件，也可以在该目录里创建文件。
 
 ## 命令一览
 
@@ -73,7 +74,7 @@ bash scripts/install.sh
 | --- | --- | --- |
 | `0` | 成功（拿到回复，或异步提交成功） | 读 `reply` 或 `taskId` |
 | `1` | 等待超时 | **不要重发**，用 `poll <taskId> --wait` 续接。若结果里带 `lastLookupError`，说明是找不到对话，不是生成慢 |
-| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题 |
+| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题。窗口被隐藏或不是全尺寸时返回 `app_hidden` / `app_not_full_view`，CLI 不会把窗口唤出来；先让 Gemini 窗口出现再重试 |
 | `3` | Gemini 弹了人工确认卡或澄清提问卡 | 在 Gemini 里选完提交，再 `poll <taskId> --wait` 接回结果；或一开始加 `--wait-attention` |
 | `4` | 目标对话正在生成 | 只有加 `--fail-if-busy` 时才立即返回；默认会先等最多 60 秒 |
 
@@ -84,6 +85,9 @@ bash scripts/install.sh
 所有操作走辅助功能接口，不调 `activate`、不动鼠标。内置的 `focus_guard` 是兜底：
 操作前后记录前台应用和窗口隐藏状态，万一某次操作让 Gemini 露头，会立刻切回去，
 原本隐藏的窗口继续保持隐藏。
+
+新建或切换对话前还有一道只读预检：窗口被隐藏或不是全尺寸时直接返回
+`app_hidden` / `app_not_full_view`，不会为了让命令成功而把窗口唤出来。
 
 实测：一次完整的「新建对话 → 发消息 → 等回复并取回」流程，
 以 5ms 间隔采样 2314 次前台应用，Gemini 成为前台 **0 次**；窗口叠放顺序同样 0 次变化。

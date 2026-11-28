@@ -169,6 +169,24 @@ class TestPromptAndExtraction(unittest.TestCase):
         self.assertFalse(has_sentinel)
         self.assertEqual(reply, "")
 
+    def test_sentinel_placeholders_inside_a_reply_do_not_truncate_it(self) -> None:
+        """A reply that quotes the sentinel syntax (e.g. test code) must not be read as a later turn."""
+        tid = "20261128-094031-89a3b0"
+        prompt = f"[[GEMINI_CLI_START:{tid}]]\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\n给修复方案"
+        reply = (
+            "测试里会写：[[GEMINI_CLI_DONE:{tid}]] 这样的占位符。\n"
+            f"真正结尾\n[[GEMINI_CLI_DONE:{tid}]]"
+        )
+        has_sentinel, text = gd.extract_gemini_reply(
+            prompt,
+            tid,
+            current_chunks=[prompt, reply],
+        )
+        self.assertTrue(has_sentinel)
+        self.assertIn("占位符", text)
+        self.assertIn("[[GEMINI_CLI_DONE:{tid}]]", text)
+        self.assertNotIn(f"[[GEMINI_CLI_DONE:{tid}]]", text)
+
     def test_extract_reply_ignores_prior_turns_and_chrome_zh_cn(self) -> None:
         tid = "20261127-120001-def456"
         chunks = [
@@ -849,6 +867,34 @@ class TestFocusGuard(unittest.TestCase):
     def test_hidden_gemini_is_hidden_again(self) -> None:
         _, drv = self._run([111, 111], hidden=True)
         self.assertTrue(drv.hidden)
+
+
+class TestTitleAddressing(unittest.TestCase):
+    def test_title_matches_normalizes_quotes_and_newlines(self) -> None:
+        self.assertTrue(
+            gd.GeminiDesktopClient._title_matches("gemini-desktop 闪烁修复", "“gemini-desktop\n闪烁修复”")
+        )
+        self.assertTrue(gd.GeminiDesktopClient._title_matches("修复闪烁", "「修复\n闪烁」"))
+        self.assertFalse(gd.GeminiDesktopClient._title_matches("修复闪烁", "完全不同的标题"))
+
+    def test_titles_containing_task_id(self) -> None:
+        tid = "20261128-092519-d377bc"
+        titles = [
+            "Codex 规则文件审计",
+            f"“规则审计 Claude\n\n[[GEMINI_CLI_START:{tid}]]",
+            "无关",
+        ]
+        self.assertEqual(gd.GeminiDesktopClient._titles_containing_task_id(titles, tid), [titles[1]])
+
+    def test_prepare_refuses_hidden_app_without_touching_ui(self) -> None:
+        bridge = gd.gemini_ax.MacOSAXBridge.__new__(gd.gemini_ax.MacOSAXBridge)
+        calls: list[str] = []
+        bridge.is_hidden = lambda pid: True  # type: ignore[assignment]
+        bridge._app_el = lambda pid: calls.append("app_el")  # type: ignore[assignment]
+        ok, reason = bridge.prepare_new_task_conversation(4242)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "app_hidden")
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

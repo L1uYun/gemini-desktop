@@ -645,6 +645,39 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
+    def _assert_safe_to_show_window(self, pid: int) -> tuple[bool, str]:
+        """Read-only preflight: is it safe to run a command that may restore Gemini's window?
+
+        Pressing File -> New Chat (the only path in Task mode, which has no sidebar button)
+        makes Gemini switch to FullViewState. When the app is hidden or has no real
+        conversation window, that restores the window and activates the app - a visible
+        flash the user sees before focus_guard puts things back. Never trade focus for success.
+        """
+        if self.is_hidden(pid):
+            return False, "app_hidden"
+        app_el = self._app_el(pid)
+        try:
+            wins_ref = self._copy_attr(app_el, "AXWindows")
+            if not wins_ref:
+                return False, "app_not_full_view"
+            try:
+                if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                    return False, "app_not_full_view"
+                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                    if self._get_str(w, "AXSubrole") != "AXStandardWindow":
+                        continue
+                    if not self._get_str(w, "AXTitle").strip():
+                        continue
+                    if self._is_minichat_window(w):
+                        continue
+                    return True, "ok"
+                return False, "app_not_full_view"
+            finally:
+                self.cf.CFRelease(wins_ref)
+        finally:
+            self.cf.CFRelease(app_el)
+
     def get_window_title(self, pid: int) -> str | None:
         app_el = self._app_el(pid)
         try:
@@ -995,39 +1028,66 @@ class MacOSAXBridge:
         if field is None:
             return False
 
+        def _search_ui_present() -> bool:
+            wins_ref = self._copy_attr(app_el, "AXWindows")
+            if not wins_ref:
+                return False
+            try:
+                if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                    return False
+                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                    f = self._find_element(
+                        w,
+                        lambda el, r: r in ("AXTextField", "AXSearchField")
+                        and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
+                        skip_outline=False,
+                        max_depth=10,
+                        max_nodes=600,
+                    )
+                    if f is not None:
+                        self.cf.CFRelease(f)
+                        return True
+                return False
+            finally:
+                self.cf.CFRelease(wins_ref)
+
+        def _close_search() -> bool:
+            """Dismiss the search overlay and verify it is gone; never leave the user in it."""
+            for _ in range(2):
+                if not _search_ui_present():
+                    return True
+                btn = self._find_element(
+                    win_el,
+                    lambda el, r: r == "AXButton"
+                    and self._get_str(el, "AXIdentifier") == "sidebar_header_search",
+                    skip_outline=False,
+                    max_depth=10,
+                    max_nodes=900,
+                )
+                if btn is not None:
+                    try:
+                        self.perform_action(btn, "AXPress")
+                    finally:
+                        self.cf.CFRelease(btn)
+                else:
+                    try:
+                        self.perform_action(field, "AXCancel")
+                    except Exception:
+                        pass
+                time.sleep(0.2)
+            return not _search_ui_present()
+
         try:
-            self.ax.AXUIElementSetAttributeValue(field, self._attr("AXFocused"), self._k_true)
+            # Never write AXFocused: it changes the window's key state and causes visible
+            # flicker (see write_prompt_and_submit). Setting AXValue alone is enough.
             cf_q = self._cfstr(target_title)
             try:
-                self.ax.AXUIElementSetAttributeValue(field, self._attr("AXValue"), cf_q)
+                set_rc = int(self.ax.AXUIElementSetAttributeValue(field, self._attr("AXValue"), cf_q))
             finally:
                 self.cf.CFRelease(cf_q)
-
-            def _close_search() -> None:
-                wins_ref = self._copy_attr(app_el, "AXWindows")
-                if wins_ref:
-                    try:
-                        if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
-                            for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                                cb = self._find_element(
-                                    w,
-                                    lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
-                                    skip_outline=False,
-                                    max_depth=10,
-                                )
-                                if cb is not None:
-                                    try:
-                                        self.perform_action(cb, "AXPress")
-                                    finally:
-                                        self.cf.CFRelease(cb)
-                                    return
-                    finally:
-                        self.cf.CFRelease(wins_ref)
-                try:
-                    self.perform_action(field, "AXCancel")
-                except Exception:
-                    pass
+            if set_rc != 0 or not self._get_str(field, "AXValue").strip():
+                return False
 
             match_deadline = time.monotonic() + 1.8
             while time.monotonic() < match_deadline:
@@ -1072,9 +1132,10 @@ class MacOSAXBridge:
                         self.cf.CFRelease(hit)
                 time.sleep(0.08)
 
-            _close_search()
             return False
         finally:
+            if not _close_search():
+                print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
 
     def open_conversation(
@@ -1096,6 +1157,12 @@ class MacOSAXBridge:
         cur = self.get_window_title(pid)
         if cur == target:
             return True, "already_open"
+
+        # Switching conversations presses UI; a hidden or minimised window would be
+        # restored and brought forward. Refuse instead of flashing the app.
+        ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
+        if not ok_safe:
+            return False, safe_reason
 
         app_el = self._app_el(pid)
         method = ""
@@ -1306,7 +1373,7 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
-    def press_new_chat(self, pid: int, timeout_s: float = 2.0) -> bool:
+    def press_new_chat(self, pid: int, timeout_s: float = 2.0, allow_menu: bool = True) -> bool:
         app_el = self._app_el(pid)
         try:
             win = self._find_main_window(app_el)
@@ -1336,7 +1403,13 @@ class MacOSAXBridge:
                 finally:
                     self.cf.CFRelease(win)
 
-            if not triggered:
+            if not triggered and allow_menu:
+                # Task mode has no sidebar, so the menu item is the only way to start a chat.
+                # It restores the window when Gemini is not in full view, which activates the
+                # app; only press it after the read-only preflight says the window is already there.
+                ok_safe, _safe_reason = self._assert_safe_to_show_window(pid)
+                if not ok_safe:
+                    return False
                 mb = self._copy_attr(app_el, "AXMenuBar")
                 if mb:
                     try:
@@ -2004,6 +2077,9 @@ class MacOSAXBridge:
         workspace_path: str | None = None,
     ) -> tuple[bool, str]:
         """Open a fresh empty Task conversation and attach optional workspace (~0.4s, zero turns sent)."""
+        ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
+        if not ok_safe:
+            return False, safe_reason
         ok_win, _ = self.ensure_main_window_silent(pid)
         if not ok_win:
             return False, "no_main_window"

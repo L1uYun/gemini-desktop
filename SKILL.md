@@ -46,7 +46,7 @@ gemini-desktop ask --chat "二脑审阅" -f /abs/path/to/prompt.md --out /abs/pa
 提示词编写规则：
 - **不要手写哨兵标记**：`ask` 会自动包裹拆分式哨兵（防止提示词气泡回显误触发完成）；只有明确不想带任何包装指令时才加 `--raw`。
 - 涉及本地文件时**一律传绝对路径**。
-- 若希望 Gemini 挂载本地代码仓自己读文件（`new --workspace /abs/dir` 或 `ask --create --workspace /abs/dir`），该目录须先在 `Gemini.app` 的「文件夹」菜单里手动打开/收藏过一次（可用 `gemini-desktop folders --json` 核实）。
+- 需要 Gemini 读写仓库文件时（默认派单就带上）加 `--workspace /abs/dir`（`new --workspace` / `ask --create --workspace`）。该目录必须已出现在 Gemini 的「文件夹」菜单里，`gemini-desktop folders --json` 可核对；传已收藏的根目录（如 `~/agentwork`）即可，其子目录同样可访问。实测挂载后可读取文件、也可在目录内创建文件。目录不在收藏列表时会返回 `workspace_not_bookmarked_in_gemini`。
 
 ### 关于新建对话的标题（零激活策略）
 
@@ -102,7 +102,7 @@ gemini-desktop tasks --limit 20 --json         # 查看本机近期派发的任�
 | --- | --- | --- |
 | `0` | `completed` / 已入队 | 正常读取 `reply` 或 `taskId`。 |
 | `1` | `timeout` | Gemini 仍在生成，或模型没输出哨兵且尚未达到稳定门槛（无哨兵时最长需 12–25 秒）。**不要重发新单**，直接 `gemini-desktop poll <taskId> --wait` 续接。超时结果里若带 `lastLookupError` / `lastSeenTitles`，说明是找不到对话而非生成慢，按这两个字段核对标题。 |
-| `2` | `ax_not_trusted` / `screen_locked` / `gemini_not_running` / 参数错误 | 按 `error` 字段修复前置条件（亮屏、拉起 App、补辅助功能权限或核对 `--chat` 精确标题）。 |
+| `2` | `ax_not_trusted` / `screen_locked` / `gemini_not_running` / `app_hidden` / `app_not_full_view` / 参数错误 | 按 `error` 字段修复前置条件（亮屏、拉起 App、补辅助功能权限或核对 `--chat` 精确标题）。`app_hidden` / `app_not_full_view` 表示 Gemini 窗口被隐藏或不是全尺寸：CLI 不会为了成功把窗口唤到前台，先点一下菜单栏的 Gemini 让窗口出现，再重试。 |
 | `3` | `needs_attention` | `Gemini.app` 弹出了人工确认/权限卡片，或 **澄清提问卡**（`confirmationCard: "clarifying_questions"`，Task 模式常主动追问范围/交付方式）；停下来提示用户在 `Gemini.app` 选完并提交，之后再 `gemini-desktop poll <taskId> --wait` 接回结果（或一开始加 `--wait-attention`）。要减少追问，提示词开头写明「不要提问、直接给结论」。 |
 | `4` | `chat_busy` | 目标对话正在生成（仅传 `--fail-if-busy` 时立即返回；默认会等最多 60s 空闲再发）。 |
 

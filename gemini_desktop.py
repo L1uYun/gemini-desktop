@@ -369,7 +369,10 @@ def extract_gemini_reply(
     """Extract only Gemini's new reply for task_id, ignoring prior turns, prompt echoes, and UI chrome."""
     start_marker = f"{SENTINEL_START_PREFIX}{task_id}{SENTINEL_SUFFIX}"
     done_marker = f"{SENTINEL_DONE_PREFIX}{task_id}{SENTINEL_SUFFIX}"
-    any_done_re = re.compile(r"\[\[(?:GEMINI_CLI|T3_BRIDGE)_DONE:[^\]]+\]\]")
+    # Only a marker carrying a real task id (YYYYMMDD-HHMMSS-*) marks a turn boundary.
+    # Replies often quote the sentinel syntax with placeholders such as "[[..._DONE:{tid}]]"
+    # while explaining or testing it; treating those as later turns truncates the whole reply.
+    any_done_re = re.compile(r"\[\[(?:GEMINI_CLI|T3_BRIDGE)_DONE:(\d{8}-\d{6}-[^\]]+)\]\]")
 
     if current_chunks is not None:
         chunks = [c for c in current_chunks if c and c.strip()]
@@ -877,24 +880,47 @@ class GeminiDesktopClient:
         }
 
     @staticmethod
-    def _title_matches(expected: str, actual: str, method: str = "") -> bool:
-        """Accept an exact window title, or the truncated sidebar prefix/ellipsis the driver fell back to.
+    def _normalize_title(title: str) -> str:
+        """Collapse whitespace/newlines and strip the quotes Gemini wraps around auto titles."""
+        collapsed = re.sub(r"\s+", " ", title).strip()
+        return collapsed.strip("\"'`“”‘’「」『』").strip()
 
-        Long auto-generated titles are elided in the sidebar, so open_conversation reports
-        method="sidebar_prefix" or "sidebar_ellipsis" and the live window title may be a
-        prefix (possibly with trailing ellipsis) of the requested one.
-        Every entry point must use this same rule, otherwise addressing by a long title
-        succeeds in one subcommand and fails verification in the next.
+    @staticmethod
+    def _titles_containing_task_id(titles: list[str], tid: str) -> list[str]:
+        """Titles that embed this task's id: the most reliable address Gemini cannot rewrite away."""
+        if not tid:
+            return []
+        out: list[str] = []
+        for t in titles:
+            if isinstance(t, str) and tid in t and t not in out:
+                out.append(t)
+        return out
+
+    @classmethod
+    def _title_matches(cls, expected: str, actual: str, method: str = "") -> bool:
+        """Accept an exact window title, a normalized variant, or the truncated sidebar prefix/ellipsis.
+
+        Gemini rewrites auto titles several times and wraps multi-line ones in curly quotes,
+        so every entry point must use this same rule.
         """
         if not actual:
             return False
         if actual == expected:
             return True
-        if method == "sidebar_prefix" and expected.startswith(actual):
+        norm_expected = cls._normalize_title(expected)
+        norm_actual = cls._normalize_title(actual)
+        if norm_actual and norm_actual == norm_expected:
+            return True
+        if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
+            # Gemini wraps multi-line auto titles; whitespace at the line breaks is not part
+            # of the name, so compare again with all whitespace removed.
+            if re.sub(r"\s+", "", norm_actual) == re.sub(r"\s+", "", norm_expected) and norm_actual:
+                return True
+        if method == "sidebar_prefix" and norm_actual and norm_expected.startswith(norm_actual):
             return True
         if method == "sidebar_ellipsis":
-            stem = actual.rstrip("….").strip()
-            return len(stem) >= 10 and expected.startswith(stem)
+            stem = norm_actual.rstrip("….").strip()
+            return len(stem) >= 10 and norm_expected.startswith(stem)
         return False
 
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
@@ -1095,6 +1121,12 @@ class GeminiDesktopClient:
                             pid, workspace_path=ws_path
                         )
                     if not ok_prep:
+                        if prep_reason in ("app_hidden", "app_not_full_view"):
+                            raise GeminiCLIError(
+                                prep_reason,
+                                "Gemini 窗口当前隐藏或不是全尺寸，后台模式不会把它唤到前台；"
+                                "请先在菜单栏点一下 Gemini，让窗口出现后重试。",
+                            )
                         raise GeminiCLIError(
                             prep_reason, f"Could not create a new chat: {prep_reason}."
                         )
@@ -1281,8 +1313,30 @@ class GeminiDesktopClient:
                         seen_titles.append(t)
                     if t in candidates and badge is None:
                         badge = c.get("badge")
+
+            # Task mode hides the sidebar entirely, so the only visible listing is the Chats
+            # menu (recent titles). Without this fallback every lookup degrades to comparing
+            # Gemini's rewritten title against the stale one recorded at dispatch.
+            if not sidebar_titles:
+                with self.ui_guard(drv, pid):
+                    mb_info = drv.list_conversations(pid, include_menubar=True, max_sidebar=0)
+                for c in mb_info.get("conversations", []):
+                    if not isinstance(c, dict):
+                        continue
+                    t = c.get("title")
+                    if isinstance(t, str) and t and t not in sidebar_titles:
+                        sidebar_titles.add(t)
+                        if len(seen_titles) < 10 and t not in seen_titles:
+                            seen_titles.append(t)
+                        if t in candidates and badge is None:
+                            badge = c.get("badge")
         except Exception:
             badge = None
+
+        # A title carrying the taskId survives Gemini's rewrites; try it before any alias.
+        tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
+        if tid_titles:
+            candidates = list(dict.fromkeys([*tid_titles, *candidates]))
 
         def _record_lookup_failure(reason: str) -> dict[str, Any]:
             now_ts = now_iso()
@@ -1395,13 +1449,26 @@ class GeminiDesktopClient:
             return _record_lookup_failure(open_reason or "conversation_not_found")
 
         active_now = str(poll.get("window_title") or "")
-        if not any(self._title_matches(t, active_now, open_reason) for t in candidates):
+        matched = any(self._title_matches(t, active_now, open_reason) for t in candidates)
+        if not matched and not (tid and tid in str(poll.get("text") or "")):
+            # Gemini can rewrite the title again after we opened it; the taskId embedded in
+            # the conversation body is the ground truth that this is the right chat.
             return _record_lookup_failure(f"title_mismatch:{active_now or '(empty)'}")
+        updates: dict[str, Any] = {}
         if active_now and active_now != chat_title:
             # Gemini renamed the chat after the reply; keep both titles addressable.
             self.save_alias(str(record.get("requestedChat") or chat_title), active_now)
             chat_title = active_now
-            _persist({"chat": chat_title, "lastLookupError": None, "updatedAt": now_iso()})
+            updates["chat"] = chat_title
+        observed = list(
+            dict.fromkeys([t for t in [active_now, *record.get("observedTitles", [])] if t])
+        )[:6]
+        if observed != list(record.get("observedTitles") or []):
+            updates["observedTitles"] = observed
+        if updates or record.get("lastLookupError"):
+            updates["lastLookupError"] = None
+            updates["updatedAt"] = now_iso()
+            _persist(updates)
 
         if poll.get("confirmation_card"):
             return _persist(
