@@ -48,13 +48,13 @@ gemini-desktop ask --chat "二脑审阅" -f /abs/path/to/prompt.md --out /abs/pa
 - 涉及本地文件时**一律传绝对路径**。
 - 需要 Gemini 读写仓库文件时（默认就会挂）用 `--workspace /abs/dir` 指定目录；不传时读 `config.json` 的 `defaultWorkspace`（本机已设为 `~/agentwork`），子目录同样可访问，可读也可写。目录必须已出现在 Gemini 的「文件夹」菜单里（`gemini-desktop folders --json` 可核对），否则返回 `workspace_not_bookmarked_in_gemini`。纯问答不想挂载时加 `--no-workspace`。
 
-### 关于新建对话的标题（零激活策略）
+### 关于新建对话的标题（默认自动标题，重命名需显式开启）
 
-`new` 和 `ask --create` **默认不重命名**：Gemini 给菜单「重命名」会创建内联编辑器并请求键盘焦点，必然把应用提到前台。默认流程改用 Gemini 自动标题：
+`new` 和 `ask --create` **默认使用 Gemini 自动标题**，保证全静默。`--rename` 会让 Gemini 尝试改成请求标题，但实测它可能在改名后继续用首条消息覆盖标题，部分已有对话的内联编辑器也不会出现，因此只能当作尽力而为，不能作为稳定保证。
 
-- `ask --create` 直接建空对话、把真实消息作为第一轮发送，不再发"种子消息"等 Gemini 回答（旧流程一次多余往返约 35 秒）；
-- `--title` / `--chat` 指定的是**请求标题**，只在寻址时作为最后兜底；Gemini 会多次改写自动标题，CLI 把每个观察到的标题都记进别名表（`<state-dir>/aliases.json`），寻址时最近的实际标题优先；
-- 确实需要固定标题时加 `--rename`，接受一次约 1 秒的前台激活。
+- `ask --create` 直接建空对话、把真实消息作为第一轮发送，不再发"种子消息"等 Gemini 回答（旧流程一次多余往返约 35 秒）。
+- `--title` / `--chat` 指定的是**请求标题**；CLI 把每个观察到的标题记进别名表（`<state-dir>/aliases.json`），并用任务标记校验打开的对话是不是本任务。
+- 显式 `--rename` 接受一次前台激活；无论是否成功，CLI 都会尝试把原前台应用切回。
 
 ### 完成判定
 

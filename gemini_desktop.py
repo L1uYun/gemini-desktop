@@ -464,24 +464,38 @@ def extract_gemini_reply(
         )
         if base and not baseline_already_passed:
             if last_start_idx == -1:
-                max_k = min(len(base), len(chunks))
-                matched_prefix = 0
-                for k in range(max_k, 0, -1):
-                    if chunks[:k] == base[-k:]:
-                        matched_prefix = k
-                        break
-                if matched_prefix > 0:
-                    cut_idx = max(cut_idx, matched_prefix)
-                else:
-                    for anchor in reversed(base[-8:]):
-                        if len(anchor) < 6:
-                            continue
-                        for idx in range(len(chunks) - 1, -1, -1):
-                            if chunks[idx] == anchor:
-                                cut_idx = max(cut_idx, idx + 1)
-                                break
-                        if cut_idx > 0:
+                # The stored baseline may be a clipped tail (C4..C11) while the transcript
+                # still starts at C0. Locate the whole stored block first; comparing only
+                # chunks[:k] against base[-k:] misses that layout and then falls into the
+                # anchor search, which used to find the *new* reply's repeated phrase.
+                block_end = 0
+                if base and len(chunks) >= len(base):
+                    base_len = len(base)
+                    for i in range(len(chunks) - base_len + 1):
+                        if chunks[i : i + base_len] == base:
+                            block_end = i + base_len
                             break
+                if block_end:
+                    cut_idx = max(cut_idx, block_end)
+                else:
+                    max_k = min(len(base), len(chunks))
+                    matched_prefix = 0
+                    for k in range(max_k, 0, -1):
+                        if chunks[:k] == base[-k:]:
+                            matched_prefix = k
+                            break
+                    if matched_prefix > 0:
+                        cut_idx = max(cut_idx, matched_prefix)
+                    else:
+                        for anchor in reversed(base[-8:]):
+                            if len(anchor) < 6:
+                                continue
+                            for idx in range(len(chunks) - 1, -1, -1):
+                                if chunks[idx] == anchor:
+                                    cut_idx = max(cut_idx, idx + 1)
+                                    break
+                            if cut_idx > 0:
+                                break
             # When the echo was found, everything after it is this task's reply. Searching
             # baseline anchors there used to cut the reply at any repeated heading (for
             # example "## Summary") whose baseline copy had scrolled out of the AX tree.
@@ -1191,17 +1205,20 @@ class GeminiDesktopClient:
         prompt = init_prompt or clean_title
         drv, pid = self.require_ready_gui()
         with self.ui_guard(drv, pid):
-            ok, final_title, detail = drv.create_task_conversation(
-                pid,
-                target_title=clean_title,
-                init_prompt=prompt,
-                workspace_path=ws_path,
-                workspace_required=workspace_required,
-                wait_s=wait_sec,
-                rename=rename,
-                wait_for_reply=wait_for_reply,
-                title_settle=TITLE_REWRITE_SETTLE_SEC,
-            )
+            # A rename opens an inline editor and activates Gemini; always try to put the
+            # previous front app back (and re-hide a hidden window) on every exit path.
+            with focus_guard(drv, pid):
+                ok, final_title, detail = drv.create_task_conversation(
+                    pid,
+                    target_title=clean_title,
+                    init_prompt=prompt,
+                    workspace_path=ws_path,
+                    workspace_required=workspace_required,
+                    wait_s=wait_sec,
+                    rename=rename,
+                    wait_for_reply=wait_for_reply,
+                    title_settle=TITLE_REWRITE_SETTLE_SEC,
+                )
         if not ok:
             if final_title == "init_requires_confirmation":
                 raise GeminiCLIError(
@@ -1295,6 +1312,50 @@ class GeminiDesktopClient:
             if self._title_matches(cand, actual, reason):
                 return True, actual or cand, reason
         return False, "", last_reason
+
+    def _open_task_chat(
+        self,
+        drv: Any,
+        pid: int,
+        titles: list[str],
+        marker: str,
+        own_titles: list[str],
+    ) -> tuple[bool, str, str, dict[str, Any] | None]:
+        """Open a task's chat and verify the dispatch marker in its body.
+
+        The alias table is keyed by the user's logical name, so reusing a name can list
+        another chat's titles as candidates. Title verification alone would accept that
+        chat (its title is in the list); the task marker in the body is chat-specific.
+        A candidate matching one of this task's own recorded titles is accepted without the
+        marker (the dispatch may still be settling, and the title itself is task-specific).
+        Without a marker (raw + short prompt) the first title match is accepted as before.
+        """
+        last_reason = "conversation_not_found"
+        last_idx = len(titles) - 1
+        own_exact = {t for t in own_titles}
+        for idx, cand in enumerate(titles):
+            use_deep = idx == last_idx
+            try:
+                with focus_guard(drv, pid):
+                    ok, reason = drv.open_conversation(pid, cand, deep=use_deep)
+            except TypeError:
+                with focus_guard(drv, pid):
+                    ok, reason = drv.open_conversation(pid, cand)
+            if not ok:
+                last_reason = reason
+                continue
+            actual = drv.get_window_title(pid) or ""
+            if not self._title_matches(cand, actual, reason):
+                last_reason = "title_verification_failed"
+                continue
+            if not marker or any(gemini_ax.titles_equal(t, cand) for t in own_exact):
+                return True, actual or cand, reason, None
+            probe = drv.poll_conversation(pid)
+            body = " ".join(str(probe.get("text") or "").split())
+            if marker in body:
+                return True, actual or cand, reason, probe
+            last_reason = f"title_mismatch:{actual or '(empty)'}"
+        return False, "", last_reason, None
 
     @staticmethod
     def _is_fresh_task(record: dict[str, Any], window_sec: float = 900.0) -> bool:
@@ -1562,6 +1623,9 @@ class GeminiDesktopClient:
                                 # may point at a deleted conversation and must not seed the
                                 # new chat's title hint or rename target.
                                 chat_title = requested_title
+                                # Creating can take tens of seconds; the busy budget starts
+                                # when the chat exists, not when the command started.
+                                deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
                     if not rename_create_pending:
                         if fresh_chat:
                             # We just created this chat, so it is already the active window; locating it
@@ -1704,6 +1768,7 @@ class GeminiDesktopClient:
                     )
                     chat_title = created["chat"]
                     fresh_chat = created.get("renameStatus") in ("auto_titled", "auto_title_pending")
+                    deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
                     continue
                 time.sleep(min(poll_interval, 2.0))
 
@@ -1750,6 +1815,26 @@ class GeminiDesktopClient:
         reply_mode = record.get("replyMode", "auto")
         raw_mode = bool(record.get("rawMode", False))
         state = runtime_state if runtime_state is not None else {}
+        own_titles = list(
+            dict.fromkeys(
+                [
+                    chat_title,
+                    *[
+                        t
+                        for t in (record.get("observedTitles") or [])
+                        if isinstance(t, str) and t
+                    ],
+                ]
+            )
+        )
+        sent_collapsed = " ".join(str(record.get("sentMessage") or "").split())
+        if not raw_mode:
+            task_marker = tid
+        elif len(sent_collapsed) >= 24:
+            task_marker = sent_collapsed[:120]
+        else:
+            # raw + very short prompt: no marker exists; title matching is the only check.
+            task_marker = ""
         now_mono = time.monotonic()
 
         if record.get("status") == "completed" and record.get("reply") is not None:
@@ -1797,7 +1882,7 @@ class GeminiDesktopClient:
         # 2. Lightweight sidebar check first (only the recent window: a full 700+ row scan
         #    costs 15s, and an in-flight task is always near the top of the sidebar).
         badge: str | None = None
-        badge_rows: list[tuple[str, Any]] = []
+        observed_rows: list[tuple[str, Any]] = []
         seen_titles: list[str] = []
         sidebar_titles: set[str] = set()
         sidebar_ok = False
@@ -1821,8 +1906,7 @@ class GeminiDesktopClient:
                     sidebar_titles.add(t)
                     if len(seen_titles) < 10:
                         seen_titles.append(t)
-                    if _title_is_candidate(t):
-                        badge_rows.append((t, c.get("badge")))
+                    observed_rows.append((t, c.get("badge")))
 
             # Task mode hides the sidebar entirely, so the only visible listing is the Chats
             # menu (recent titles). Without this fallback every lookup degrades to comparing
@@ -1838,34 +1922,39 @@ class GeminiDesktopClient:
                         sidebar_titles.add(t)
                         if len(seen_titles) < 10 and t not in seen_titles:
                             seen_titles.append(t)
-                        if t in candidates:
-                            badge_rows.append((t, c.get("badge")))
+                        observed_rows.append((t, c.get("badge")))
         except Exception:
             badge = None
-            badge_rows.clear()
-
-        # A truncated title can match another chat's row; reading its badge would report the
-        # wrong chat's state (spurious needs_attention or a task stuck in_flight). Exact
-        # matches and a truncated *target* are safe; a prefix-only attribution for a longer
-        # full title is applied only after the opened window title verifies.
-        if len(badge_rows) == 1:
-            row_title, row_badge = badge_rows[0]
-            exact_attr = any(
-                gemini_ax.titles_equal(c, row_title) for c in candidates
-            )
-            truncated_target = any(
-                c.endswith(("…", "...")) and gemini_ax.titles_ellipsis_match(c, row_title)
-                for c in candidates
-            )
-            if exact_attr or truncated_target:
-                badge = row_badge
-            # Otherwise the only row matching shares a visible prefix with the target but
-            # may be a different chat; its badge must not drive this task's state.
+            observed_rows.clear()
 
         # A title carrying the taskId survives Gemini's rewrites; try it before any alias.
         tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
         if tid_titles:
             candidates = list(dict.fromkeys([*tid_titles, *candidates]))
+            own_titles = list(dict.fromkeys([*tid_titles, *own_titles]))
+
+        def _title_is_own(title: str) -> bool:
+            return bool(title) and any(
+                self._title_matches(c, title, "sidebar_ellipsis") for c in own_titles
+            )
+
+        # Only badges from rows that are this task's own titles (current title, titles it
+        # was observed under, titles carrying its taskId) may drive the task state. Rows
+        # matched through an alias of a reused logical name belong to another chat.
+        badge_rows = [(t, b) for t, b in observed_rows if _title_is_own(t)]
+        if len(badge_rows) == 1:
+            row_title, row_badge = badge_rows[0]
+            exact_attr = any(
+                gemini_ax.titles_equal(c, row_title) for c in own_titles
+            )
+            truncated_target = any(
+                c.endswith(("…", "...")) and gemini_ax.titles_ellipsis_match(c, row_title)
+                for c in own_titles
+            )
+            if exact_attr or truncated_target:
+                badge = row_badge
+            # Otherwise the only matching own title is a truncated prefix of a longer title;
+            # it may still be a different chat, so its badge must not drive this task.
 
         def _record_lookup_failure(reason: str) -> dict[str, Any]:
             now_ts = now_iso()
@@ -2028,14 +2117,18 @@ class GeminiDesktopClient:
                 if (
                     sidebar_ok
                     and self._is_fresh_task(record)
-                    and not any(_title_is_candidate(t) for t in sidebar_titles)
-                    and not _title_is_candidate(current_win_title)
+                    and not any(_title_is_own(t) for t in sidebar_titles)
+                    and not _title_is_own(current_win_title)
                 ):
                     # The recorded title vanished (Gemini rewrote it). Concurrent dispatches
                     # can push our chat to row 2+, so probe several recent titles.
                     _probe_recent_titles()
                 if not ok_open:
-                    ok_open, _, open_reason = self._open_any_title(drv, pid, candidates)
+                    ok_open, _, open_reason, verified_probe = self._open_task_chat(
+                        drv, pid, candidates, task_marker, own_titles
+                    )
+                    if ok_open and verified_probe is not None:
+                        probe = verified_probe
                 if not ok_open and not tried_recent and self._is_fresh_task(record):
                     _probe_recent_titles()
                 if ok_open:
@@ -2048,7 +2141,8 @@ class GeminiDesktopClient:
 
         active_now = str(poll.get("window_title") or "")
         matched = any(self._title_matches(t, active_now, open_reason) for t in candidates)
-        if not matched and not (tid and tid in str(poll.get("text") or "")):
+        body_text = " ".join(str(poll.get("text") or "").split())
+        if not matched and not (task_marker and task_marker in body_text):
             # Gemini can rewrite the title again after we opened it; the taskId embedded in
             # the conversation body is the ground truth that this is the right chat.
             return _record_lookup_failure(f"title_mismatch:{active_now or '(empty)'}")
@@ -2857,7 +2951,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_new.add_argument(
         "--rename",
         action="store_true",
-        help="Rename the chat after creation (opens Gemini's inline editor, which briefly activates the app)",
+        help="After creation, ask Gemini to rename the chat to --title (opens its inline editor and briefly activates the app; Gemini may rewrite the title again)",
     )
     p_new.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
@@ -2880,7 +2974,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument(
         "--rename",
         action="store_true",
-        help="With --create, rename the new chat to --chat (briefly activates Gemini's inline editor)",
+        help="With --create, ask Gemini to rename the new chat to --chat (opens its inline editor and briefly activates the app; Gemini may rewrite the title again)",
     )
     p_ask.add_argument("--raw", action="store_true", help="Send raw message without sentinel/outbox framing")
     p_ask.add_argument("--reply-mode", choices=("ax", "auto", "outbox"), default="ax", help="Reply collection channel (default: ax; 'auto'/'outbox' require outbox dir connected in Gemini.app)")

@@ -3389,3 +3389,106 @@ class TestR15Regressions(unittest.TestCase):
         out = self.state_dir / "reply.md"
         gd.atomic_write_bytes(out, b"x", mode=0o644)
         self.assertEqual(out.stat().st_mode & 0o777, 0o644)
+
+
+class _NoSearchUiStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self) -> None:
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+        self.performed = False
+
+    def _copy_attr(self, el, name):  # type: ignore[override]
+        return None
+
+    def _find_element(self, root, pred, **kwargs):  # type: ignore[override]
+        return None
+
+    def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
+        self.performed = True
+        return 0
+
+
+class TestR16Regressions(unittest.TestCase):
+    """Guards for the sixteenth review: aliases of a reused logical name must not adopt
+    another chat, clipped baselines must still anchor, search must not write unrelated
+    text fields, and deep prefix rows must not block the menu retry of an exact row."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_clipped_baseline_is_found_as_a_block(self) -> None:
+        tid = "20261129-180000-r16ext"
+        base = [f"chunk{i}" for i in range(12)]
+        base[-1] = "No issues found."
+        clipped = gd.clip_baseline_chunks(base)
+        sent = "do review"
+        chunks = base + [sent, "Part 1", "No issues found."]
+        _, reply = gd.extract_gemini_reply(
+            "", tid, baseline_chunks=clipped, current_chunks=chunks,
+            raw_mode=True, sent_message=sent,
+        )
+        self.assertEqual(reply, "Part 1\nNo issues found.")
+
+    def test_old_alias_chat_is_not_adopted_without_the_task_marker(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": "Task 1 Summary", "pinned": False, "badge": "needs_attention"}
+        ]
+        drv.active_title = "Task 1 Summary"
+        drv.poll_states["Task 1 Summary"] = [
+            {
+                "has_window": True,
+                "window_title": "Task 1 Summary",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": ["Old prompt", "WRONG REPLY FROM OLD CHAT"],
+                "text": "Old prompt\nWRONG REPLY FROM OLD CHAT",
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        client.setup()
+        gd.atomic_write_json(self.state_dir / "aliases.json", {"二脑审阅": ["Task 1 Summary"]})
+        tid = "20261129-180001-r16als"
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Task 2 Summary",
+            "requestedChat": "二脑审阅",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        self.assertNotEqual(out.get("status"), "needs_attention")
+        self.assertEqual(out.get("chat"), "Task 2 Summary")
+        self.assertIsNone(out.get("reply"))
+        self.assertIsNotNone(out.get("lastLookupError"))
+
+    def test_unrelated_text_field_is_never_used_for_search(self) -> None:
+        stub = _NoSearchUiStub()
+        result = stub._search_and_open_conversation(1, 2, 3, "Target Chat")
+        self.assertEqual(result, "")
+        self.assertFalse(stub.performed)
+
+    def test_two_deep_prefix_rows_do_not_block_the_exact_row_menu_retry(self) -> None:
+        rows = ["Weekly Review", *[f"Filler chat {i}" for i in range(1, 80)],
+                "Weekly Review…", "Weekly Review…"]
+        titles = ["Other chat", *[f"Filler chat {i}" for i in range(1, 80)],
+                  "Other chat", "Other chat"]
+        bridge = _PerElementOpenStub(rows, titles)
+        ok, method = bridge.open_conversation(1, "Weekly Review", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "menubar")

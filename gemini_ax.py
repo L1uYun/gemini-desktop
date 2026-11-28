@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -203,6 +204,14 @@ def titles_ellipsis_match(a: str, b: str) -> bool:
             if len(stem) >= 10 and other.startswith(stem):
                 return True
     return False
+
+
+# Search result labels append a relative time after the title ("…、40秒钟", "…、昨天").
+# Only strip shapes that really look like a time, so a title containing "、" survives.
+_SEARCH_TIME_SUFFIX_RE = re.compile(
+    r"[、,，]\s*(?:刚刚|今天|昨天|前天|上周|上个月|"
+    r"\d+\s*(?:秒|秒钟|分钟|小时|天|周|个月|年)(?:前|钟)?)\s*$"
+)
 
 
 def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
@@ -1339,12 +1348,10 @@ class MacOSAXBridge:
                                 return f
                 finally:
                     self.cf.CFRelease(wins_ref)
-            return self._find_element(
-                win_el,
-                lambda el, r: r in ("AXTextField", "AXSearchField") and self._get_str(el, "AXIdentifier") != "settings_search_field",
-                skip_outline=False,
-                max_depth=12,
-            )
+            # Never fall back to an arbitrary text field: when the overlay is not open,
+            # the main window can contain an inline rename editor or a card input, and
+            # writing the query there corrupts unrelated UI state.
+            return None
 
         field = _find_search_field()
         if field is None:
@@ -1371,6 +1378,8 @@ class MacOSAXBridge:
                 time.sleep(0.05)
 
         if field is None:
+            if os.environ.get("GD_SEARCH_DEBUG"):
+                print("[search] no field", file=sys.stderr)
             return ""
 
         def _search_ui_present() -> bool:
@@ -1397,30 +1406,58 @@ class MacOSAXBridge:
             finally:
                 self.cf.CFRelease(wins_ref)
 
+        def _press_search_close_button() -> bool:
+            wins_ref = self._copy_attr(app_el, "AXWindows")
+            if not wins_ref:
+                return False
+            try:
+                if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                    return False
+                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                    btn = self._find_element(
+                        w,
+                        lambda el, r: r == "AXButton"
+                        and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
+                        skip_outline=False,
+                        max_depth=10,
+                        max_nodes=600,
+                    )
+                    if btn is not None:
+                        try:
+                            self.perform_action(btn, "AXPress")
+                        finally:
+                            self.cf.CFRelease(btn)
+                        return True
+                return False
+            finally:
+                self.cf.CFRelease(wins_ref)
+
         def _close_search() -> bool:
             """Dismiss the search overlay and verify it is gone; never leave the user in it."""
-            for _ in range(2):
+            for _ in range(3):
                 if not _search_ui_present():
                     return True
-                btn = self._find_element(
-                    win_el,
-                    lambda el, r: r == "AXButton"
-                    and self._get_str(el, "AXIdentifier") == "sidebar_header_search",
-                    skip_outline=False,
-                    max_depth=10,
-                    max_nodes=900,
-                )
-                if btn is not None:
-                    try:
-                        self.perform_action(btn, "AXPress")
-                    finally:
-                        self.cf.CFRelease(btn)
-                else:
-                    try:
-                        self.perform_action(field, "AXCancel")
-                    except Exception:
-                        pass
-                time.sleep(0.2)
+                if not _press_search_close_button():
+                    btn = self._find_element(
+                        win_el,
+                        lambda el, r: r == "AXButton"
+                        and self._get_str(el, "AXIdentifier") == "sidebar_header_search",
+                        skip_outline=False,
+                        max_depth=10,
+                        max_nodes=900,
+                    )
+                    if btn is not None:
+                        try:
+                            self.perform_action(btn, "AXPress")
+                        finally:
+                            self.cf.CFRelease(btn)
+                    else:
+                        try:
+                            self.perform_action(field, "AXCancel")
+                        except Exception:
+                            pass
+                time.sleep(0.25)
             return not _search_ui_present()
 
         try:
@@ -1481,6 +1518,8 @@ class MacOSAXBridge:
                         self.cf.CFRelease(wins_ref)
                 else:
                     hit, ambiguous = self._unique_search_row([win_el], target_title)
+                if os.environ.get("GD_SEARCH_DEBUG"):
+                    print(f"[search] hit={hit} ambiguous={ambiguous}", file=sys.stderr)
                 if ambiguous:
                     return "ambiguous"
                 if hit is None:
@@ -1504,9 +1543,12 @@ class MacOSAXBridge:
                             expected = normalize_title_text(target_title).rstrip("….").strip()
                             if len(expected) < 10:
                                 expected = ""
-                        if self._press_and_confirm_title(
+                        pressed = self._press_and_confirm_title(
                             pid, hit, target_title, expected_prefix=expected, timeout_s=0.8
-                        ):
+                        )
+                        if os.environ.get("GD_SEARCH_DEBUG"):
+                            print(f"[search] pressed={pressed} title={self.get_window_title(pid)!r}", file=sys.stderr)
+                        if pressed:
                             return "search"
                     finally:
                         self.cf.CFRelease(hit)
@@ -1528,6 +1570,7 @@ class MacOSAXBridge:
         the overlay in that mode: the main window also contains transcript text.
         """
         exact: list[int] = []
+        stem_exact: list[int] = []
         prefix: list[int] = []
 
         def _add(bucket: list[int], el: int) -> None:
@@ -1545,22 +1588,23 @@ class MacOSAXBridge:
             raw = self._get_str(el, "AXDescription").strip() or self._get_str(
                 el, "AXTitle"
             ).strip()
-            desc = parse_sidebar_row_label(raw)["title"] if raw else ""
+            if not raw:
+                return False
+            desc = _SEARCH_TIME_SUFFIX_RE.sub("", parse_sidebar_row_label(raw)["title"]).strip()
             if not desc:
                 return False
-            matched_exact = titles_equal(desc, target_title)
-            if not matched_exact:
-                # Result rows may append a date/section after the title ("Weekly Sync、昨天");
-                # the title itself is the normalized prefix before the separator.
-                stem = normalize_title_text(target_title).rstrip("….").strip()
-                if stem:
-                    matched_exact = (
-                        desc.startswith(stem + "、")
-                        or desc.startswith(stem + ",")
-                        or desc.startswith(stem + "，")
-                    )
-            if matched_exact:
+            if titles_equal(desc, target_title):
                 _add(exact, el)
+            elif desc.endswith(("…", "...")):
+                # A search row can render the full title truncated with "...". When the
+                # visible stem equals the requested title it is a weaker exact candidate:
+                # a true full-title row (if present) still wins, and two such rows are
+                # ambiguous because a longer chat truncating at the same point looks equal.
+                stem_only = desc.rstrip("….").strip()
+                if stem_only and titles_equal(stem_only, target_title):
+                    _add(stem_exact, el)
+                elif titles_ellipsis_match(desc, target_title):
+                    _add(prefix, el)
             elif titles_ellipsis_match(desc, target_title):
                 _add(prefix, el)
             return False
@@ -1570,32 +1614,36 @@ class MacOSAXBridge:
                 if el != keep:
                     self.cf.CFRelease(el)
 
+        def _release_all() -> None:
+            _release(exact)
+            _release(stem_exact)
+            _release(prefix)
+
         try:
             for root in roots:
                 self._walk(root, _collect, skip_outline=False, max_depth=14, max_nodes=900)
-                if exact or prefix:
+                if exact or stem_exact or prefix:
                     break
             if target_title.endswith(("…", "...")):
-                combined = [*exact, *prefix]
+                combined = [*exact, *stem_exact, *prefix]
                 if len(combined) > 1:
-                    _release(combined)
+                    _release_all()
                     return None, True
                 return (combined[0] if combined else None), False
             if exact:
                 if len(exact) > 1:
-                    _release(exact)
-                    _release(prefix)
+                    _release_all()
                     return None, True
-                _release(exact, keep=exact[0])
+                _release(stem_exact)
                 _release(prefix)
                 return exact[0], False
-            if len(prefix) > 1:
-                _release(prefix)
+            combined = [*stem_exact, *prefix]
+            if len(combined) > 1:
+                _release_all()
                 return None, True
-            return (prefix[0] if prefix else None), False
+            return (combined[0] if combined else None), False
         except Exception:
-            _release(exact)
-            _release(prefix)
+            _release_all()
             raise
 
     def _ellipsis_title_ambiguous(self, pid: int, target: str) -> bool:
@@ -1769,7 +1817,13 @@ class MacOSAXBridge:
                                     not exact_hits and len(ellipsis_hits) > 1
                                 )
                             if ambiguous:
-                                return "ambiguous" if press else "match_ambiguous"
+                                if press:
+                                    return "ambiguous"
+                                return (
+                                    "match_exact_multi"
+                                    if len(exact_hits) > 1
+                                    else "match_ellipsis_multi"
+                                )
                             if not exact_hits and not ellipsis_hits:
                                 return ""
                             if not press:
@@ -1823,7 +1877,8 @@ class MacOSAXBridge:
                                     elif fast_result == "exact_unpressed":
                                         # The exact row failed to switch; deeper prefix rows
                                         # are other chats, so retry via menu/search instead.
-                                        if probe == "match_exact" or probe == "match_ambiguous":
+                                        # Only a second exact row makes this ambiguous.
+                                        if probe in ("match_exact", "match_exact_multi"):
                                             return False, "ambiguous_title"
                                     elif probe == "match_exact":
                                         # A full target's exact row sits deeper; the failed
@@ -2443,25 +2498,25 @@ class MacOSAXBridge:
                     return False, current_title
                 target_btn = None
                 try:
-                    def _scan(max_items: int | None) -> int | None:
+                    def _scan(max_items: int | None, wanted: str) -> int | None:
                         btns = self._iter_sidebar_buttons(outline, max_items=max_items)
                         try:
                             exact = [
                                 btn
                                 for btn, parsed in btns
-                                if parsed["title"] == current_title
-                                or titles_equal(parsed["title"], current_title)
+                                if parsed["title"] == wanted
+                                or titles_equal(parsed["title"], wanted)
                             ]
                             ellipsis = [
                                 btn
                                 for btn, parsed in btns
-                                if titles_ellipsis_match(parsed["title"], current_title)
+                                if titles_ellipsis_match(parsed["title"], wanted)
                             ]
                             # A rename must never guess: one exact row, or exactly one
                             # truncated match when no exact row exists. For a truncated
                             # target the exact row is also an ellipsis match, so any second
                             # prefix row makes the choice ambiguous.
-                            if current_title.endswith(("…", "...")) and len(ellipsis) > 1:
+                            if wanted.endswith(("…", "...")) and len(ellipsis) > 1:
                                 return None
                             chosen = exact[0] if len(exact) == 1 else None
                             if chosen is None and not exact and len(ellipsis) == 1:
@@ -2474,13 +2529,32 @@ class MacOSAXBridge:
                                 self.cf.CFRelease(btn)
 
                     # Renaming almost always targets a recent chat; only fall back to the full
-                    # 700+ row walk when the top of the sidebar does not contain it.
-                    target_btn = _scan(20)
-                    if target_btn is None:
-                        target_btn = _scan(None)
+                    # 700+ row walk when the top of the sidebar does not contain it. When the
+                    # fast window does contain one, still confirm against the full list: a
+                    # duplicate beyond row 20 must make the rename ambiguous, not guessed.
+                    target_btn = None
+                    wanted = current_title
+                    for _attempt in range(3):
+                        wanted = self.get_window_title(pid) or current_title
+                        target_btn = _scan(20, wanted)
+                        if target_btn is not None:
+                            confirmed = _scan(None, wanted)
+                            same = confirmed is not None and self.cf.CFEqual(confirmed, target_btn)
+                            if confirmed is not None:
+                                self.cf.CFRelease(confirmed)
+                            if not same:
+                                self.cf.CFRelease(target_btn)
+                                target_btn = None
+                        else:
+                            target_btn = _scan(None, wanted)
+                        if target_btn is not None:
+                            break
+                        time.sleep(0.5)
                 finally:
                     self.cf.CFRelease(outline)
 
+                if os.environ.get("GD_RENAME_DEBUG"):
+                    print(f"[rename] wanted={wanted!r} btn={target_btn}", file=sys.stderr)
                 if target_btn is None:
                     return False, current_title
 
@@ -2520,6 +2594,8 @@ class MacOSAXBridge:
                             menu_el = None
                         time.sleep(0.05)
 
+                    if os.environ.get("GD_RENAME_DEBUG"):
+                        print(f"[rename] menu={menu_el} item={rename_item}", file=sys.stderr)
                     if rename_item is None:
                         if menu_el is not None:
                             try:
@@ -2577,6 +2653,15 @@ class MacOSAXBridge:
                                 max_depth=14,
                             )
                             if tf is not None:
+                                if os.environ.get("GD_RENAME_DEBUG"):
+                                    print(
+                                        f"[rename] field={tf} container={c} "
+                                        f"role={self._get_str(tf, 'AXRole')!r} "
+                                        f"ident={self._get_str(tf, 'AXIdentifier')!r} "
+                                        f"title={self._get_str(tf, 'AXTitle')!r} "
+                                        f"desc={self._get_str(tf, 'AXDescription')!r}",
+                                        file=sys.stderr,
+                                    )
                                 try:
                                     self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXFocused"), self._k_true)
                                     cf_t = self._cfstr(new_title)
@@ -2599,6 +2684,15 @@ class MacOSAXBridge:
                                     skip_outline=False,
                                     max_depth=14,
                                 )
+                                if os.environ.get("GD_RENAME_DEBUG"):
+                                    print(
+                                        f"[rename] ok_btn={ok_btn} "
+                                        f"role={self._get_str(ok_btn, 'AXRole')!r} "
+                                        f"ident={self._get_str(ok_btn, 'AXIdentifier')!r} "
+                                        f"title={self._get_str(ok_btn, 'AXTitle')!r} "
+                                        f"desc={self._get_str(ok_btn, 'AXDescription')!r}",
+                                        file=sys.stderr,
+                                    )
                                 if ok_btn is not None:
                                     try:
                                         self.perform_action(ok_btn, "AXPress")
@@ -2613,13 +2707,18 @@ class MacOSAXBridge:
                         break
                     time.sleep(0.08)
 
+                if os.environ.get("GD_RENAME_DEBUG"):
+                    print(f"[rename] renamed={renamed}", file=sys.stderr)
                 if renamed:
-                    wait_end = time.monotonic() + 6.0
+                    # The editor commits asynchronously and Gemini may still be finishing a
+                    # title rewrite; 6s produced false negatives that later became the new
+                    # title anyway. Allow up to 10s and only judge by the observed title.
+                    wait_end = time.monotonic() + 10.0
                     while time.monotonic() < wait_end:
                         cur = self.get_window_title(pid)
                         if cur == new_title:
                             return True, new_title
-                        time.sleep(0.12)
+                        time.sleep(0.15)
                 actual = self.get_window_title(pid) or current_title
                 return actual == new_title, actual
             finally:
@@ -2899,10 +2998,18 @@ class MacOSAXBridge:
         if not ok_sub:
             return False, sub_reason, ""
 
-        if not rename and not wait_for_reply:
+        if not wait_for_reply:
             # Fast path for async dispatch: return as soon as Gemini assigns any real title.
+            # With rename it is renamed immediately instead of waiting for the reply to
+            # settle; Gemini may still rewrite the title later, so the caller keeps aliases
+            # and task-marker probing as a fallback.
             title = self.wait_for_chat_title(pid, timeout_s=min(max(2.0, wait_s), 6.0))
-            return (True, title, "auto_titled") if title else (True, "", "auto_title_pending")
+            if not title:
+                return True, "", "auto_title_pending"
+            if not rename:
+                return True, title, "auto_titled"
+            ok_ren, final_title = self.rename_conversation(pid, title, target_title)
+            return True, final_title, ("renamed" if ok_ren else "auto_titled")
 
         deadline = time.monotonic() + max(10.0, wait_s) + title_settle
         saw_done = False
@@ -2943,7 +3050,10 @@ class MacOSAXBridge:
         if not rename:
             return True, actual_title, "auto_titled"
 
-        ok_ren, final_title = self.rename_conversation(pid, actual_title, target_title)
+        # Gemini may have rewritten the title once more while the reply settled; use the
+        # live title so the sidebar scan targets the row that actually exists now.
+        live_title = self.get_window_title(pid) or actual_title
+        ok_ren, final_title = self.rename_conversation(pid, live_title, target_title)
         return True, final_title, ("renamed" if ok_ren else "auto_titled")
 
 
