@@ -8,6 +8,8 @@ so any shell script or coding agent can drive Gemini.app Task conversations dire
 from __future__ import annotations
 
 import argparse
+import ctypes
+import ctypes.util
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
@@ -946,9 +948,13 @@ class GeminiDesktopClient:
         for idx, cand in enumerate(titles):
             use_deep = idx == last_idx
             try:
-                ok, reason = drv.open_conversation(pid, cand, deep=use_deep)
+                # Restore immediately after the switch press: if the press raised Gemini,
+                # the outer guard would otherwise only fix it after the rest of the scan.
+                with focus_guard(drv, pid):
+                    ok, reason = drv.open_conversation(pid, cand, deep=use_deep)
             except TypeError:
-                ok, reason = drv.open_conversation(pid, cand)
+                with focus_guard(drv, pid):
+                    ok, reason = drv.open_conversation(pid, cand)
             if not ok:
                 last_reason = reason
                 continue
@@ -1706,10 +1712,51 @@ class GeminiDesktopClient:
             time.sleep(max(0.2, float(poll_interval)))
 
 
+_NS_OBJC: dict[str, Any] = {}
+
+
+def _ns_frontmost_pid() -> int | None:
+    """Frontmost PID via NSWorkspace in-process.
+
+    lsappinfo subprocesses were measured lying under load (296 of 866 samples reported a
+    wrong app), which made focus_guard both miss real steals and fight false ones.
+    """
+    if sys.platform != "darwin":
+        return None
+    try:
+        if not _NS_OBJC:
+            ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+            objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc") or "libobjc.dylib")
+            objc.objc_getClass.restype = ctypes.c_void_p
+            objc.objc_getClass.argtypes = [ctypes.c_char_p]
+            objc.sel_registerName.restype = ctypes.c_void_p
+            objc.sel_registerName.argtypes = [ctypes.c_char_p]
+            _NS_OBJC["send_ptr"] = ctypes.CFUNCTYPE(
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+            )(("objc_msgSend", objc))
+            _NS_OBJC["send_int"] = ctypes.CFUNCTYPE(
+                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+            )(("objc_msgSend", objc))
+            _NS_OBJC["ws"] = _NS_OBJC["send_ptr"](
+                objc.objc_getClass(b"NSWorkspace"), objc.sel_registerName(b"sharedWorkspace")
+            )
+            _NS_OBJC["sel_front"] = objc.sel_registerName(b"frontmostApplication")
+            _NS_OBJC["sel_pid"] = objc.sel_registerName(b"processIdentifier")
+        app = _NS_OBJC["send_ptr"](_NS_OBJC["ws"], _NS_OBJC["sel_front"])
+        if not app:
+            return None
+        return int(_NS_OBJC["send_int"](app, _NS_OBJC["sel_pid"]))
+    except Exception:
+        return None
+
+
 def _frontmost_app_pid() -> int | None:
     """Return the PID of the frontmost application (None when unavailable)."""
     if sys.platform != "darwin":
         return None
+    pid = _ns_frontmost_pid()
+    if pid is not None:
+        return pid
     try:
         asn = subprocess.run(
             ["/usr/bin/lsappinfo", "front"], capture_output=True, text=True, timeout=5
