@@ -3230,3 +3230,162 @@ class TestR14Regressions(unittest.TestCase):
         self.assertTrue(bridge._ellipsis_title_ambiguous(1, target))
         single = _TaskModeAmbiguityStub(["Long Project Audit Round 1"])
         self.assertFalse(single._ellipsis_title_ambiguous(1, target))
+
+
+class _TruncatedProbeDriver(FakeAXDriver):
+    """A recent chat whose sidebar label is truncated; opening it yields the full title."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conversations = [
+            {"title": "Long Chat Conversation…", "pinned": False, "badge": None}
+        ]
+        self.active_title = "Other chat"
+
+    def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
+        if target_title == "Long Chat Conversation…":
+            self.active_title = "Long Chat Conversation Complete"
+            return True, "sidebar_ellipsis"
+        return super().open_conversation(pid, target_title, deep)
+
+
+class _DisabledNewChatStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self) -> None:
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+        self.performed = False
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _find_element(self, root, pred, **kwargs):  # type: ignore[override]
+        return 7 if root == 2 else None
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        return "New chat" if (el == 7 and name == "AXTitle") else ""
+
+    def _get_bool(self, el, name, default=False):  # type: ignore[override]
+        return False
+
+    def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
+        self.performed = True
+        return 0
+
+    def get_window_title(self, pid: int) -> str:  # type: ignore[override]
+        return "Existing chat"
+
+
+class TestR15Regressions(unittest.TestCase):
+    """Guards for the fifteenth review: hidden truncated titles must not change the model,
+    search matching must not press transcript/first-hit rows, probe aliases must store the
+    full title, an exact row's failed press must still reach menu/search, a disabled new
+    chat control is not success, and --out honors its requested mode."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, chat: str) -> dict:
+        return {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat,
+            "requestedChat": chat,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+
+    def test_hidden_truncated_target_does_not_change_the_model(self) -> None:
+        gd.atomic_write_json(self.state_dir / "config.json", {"schemaVersion": 1, "defaultModel": "Neon"})
+        drv = FakeAXDriver()
+        drv.hidden = True
+        drv.model = "Hydrogen"
+        drv.active_title = "Long Project Review Part 1"
+        client = self._client(drv)
+        self.assertIsNone(client._align_default_model("Long Project Review…"))
+        self.assertEqual(drv.model, "Hydrogen")
+
+    def test_search_unique_exact_row_wins_over_a_prefix_row(self) -> None:
+        stub = _SearchRowStub(
+            [
+                (1, "gemini_search_row_1", "Project Alpha Review、今天"),
+                (2, "gemini_search_row_2", "Project Alpha Review…"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], "Project Alpha Review")
+        self.assertEqual(hit, 1)
+        self.assertFalse(ambiguous)
+        self.assertEqual(stub.released, [2])
+
+    def test_search_overlay_fallback_still_requires_a_unique_clickable_row(self) -> None:
+        stub = _SearchRowStub(
+            [
+                (1, "", "Audit"),
+                (2, "", "Audit"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], "Audit", require_identifier=False)
+        self.assertIsNone(hit)
+        self.assertTrue(ambiguous)
+        single = _SearchRowStub([(3, "", "Audit")])
+        hit, ambiguous = single._unique_search_row([9], "Audit", require_identifier=False)
+        self.assertEqual(hit, 3)
+        self.assertFalse(ambiguous)
+
+    def test_probe_saves_the_full_title_not_the_truncated_label(self) -> None:
+        drv = _TruncatedProbeDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-170000-r15als"
+        drv.poll_states["Long Chat Conversation Complete"] = [
+            {
+                "has_window": True,
+                "window_title": "Long Chat Conversation Complete",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": [f"Reply about {tid}"],
+                "text": f"Reply about {tid}",
+                "truncated": False,
+            }
+        ]
+        rec = self._record(tid, "Auto Title")
+        gd.atomic_write_json(client.task_file(tid), rec)
+        client.check_task_once(rec, grace_seconds=0.0)
+        aliases = client.resolve_chat_titles("Auto Title")
+        self.assertIn("Long Chat Conversation Complete", aliases)
+        self.assertNotIn("Long Chat Conversation…", aliases)
+
+    def test_failed_exact_row_still_reaches_the_menu(self) -> None:
+        rows = ["Weekly Review", *[f"Filler chat {i}" for i in range(1, 80)],
+                "Weekly Review…"]
+        titles = ["Other chat", *[f"Filler chat {i}" for i in range(1, 80)],
+                  "Other chat"]
+        bridge = _PerElementOpenStub(rows, titles)
+        ok, method = bridge.open_conversation(1, "Weekly Review", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "menubar")
+
+    def test_disabled_new_chat_control_is_not_success(self) -> None:
+        bridge = _DisabledNewChatStub()
+        self.assertFalse(bridge.press_new_chat(1, timeout_s=0.1, allow_menu=False))
+        self.assertFalse(bridge.performed)
+
+    def test_out_file_mode_is_not_masked_by_umask(self) -> None:
+        client = self._client()
+        client.setup()
+        out = self.state_dir / "reply.md"
+        gd.atomic_write_bytes(out, b"x", mode=0o644)
+        self.assertEqual(out.stat().st_mode & 0o777, 0o644)

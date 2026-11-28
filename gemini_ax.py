@@ -1442,26 +1442,25 @@ class MacOSAXBridge:
             if set_rc != 0 or not self._get_str(field, "AXValue").strip():
                 return ""
 
+            def _search_overlay_root() -> int | None:
+                node = field
+                chain: list[int] = []
+                try:
+                    for _ in range(6):
+                        parent = self._copy_attr(node, "AXParent")
+                        if not parent:
+                            return None
+                        if self._get_str(parent, "AXIdentifier") == "gemini_search_view":
+                            return parent
+                        chain.append(parent)
+                        node = parent
+                    return None
+                finally:
+                    for el in chain:
+                        self.cf.CFRelease(el)
+
             match_deadline = time.monotonic() + 1.8
             while time.monotonic() < match_deadline:
-                def _is_match(el: int, role: str) -> bool:
-                    if role not in ("AXButton", "AXRow", "AXStaticText", "AXMenuItem"):
-                        return False
-                    ident = self._get_str(el, "AXIdentifier")
-                    desc = self._get_str(el, "AXDescription").strip()
-                    if ident.startswith("gemini_search_row_") and (
-                        desc == target_title
-                        or desc.startswith(target_title + "、")
-                        or desc.startswith(target_title + ",")
-                        or desc.startswith(target_title + "，")
-                    ):
-                        return True
-                    for attr in ("AXTitle", "AXDescription", "AXValue"):
-                        val = self._get_str(el, attr).strip()
-                        if val and titles_equal(parse_sidebar_row_label(val)["title"], target_title):
-                            return True
-                    return False
-
                 # The overlay lists every chat that matches, and a truncated prefix can
                 # match several. Walk the dedicated result rows only, and press one only
                 # when it is the sole result. The window array owns its borrowed elements,
@@ -1485,11 +1484,19 @@ class MacOSAXBridge:
                 if ambiguous:
                     return "ambiguous"
                 if hit is None:
-                    # Builds without identifiable search-row elements still expose the title
-                    # as text; accept only normalized exact matches there, never prefixes.
-                    hit = self._find_element(
-                        win_el, _is_match, skip_outline=False, max_depth=14, max_nodes=900
-                    )
+                    # Builds without identifiable result rows: walk only the overlay and
+                    # accept a unique clickable match, never transcript text or the first
+                    # of several same-named results.
+                    overlay = _search_overlay_root()
+                    if overlay is not None:
+                        try:
+                            hit, ambiguous = self._unique_search_row(
+                                [overlay], target_title, require_identifier=False
+                            )
+                        finally:
+                            self.cf.CFRelease(overlay)
+                        if ambiguous:
+                            return "ambiguous"
                 if hit is not None:
                     try:
                         expected = ""
@@ -1511,51 +1518,84 @@ class MacOSAXBridge:
                 print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
 
-    def _unique_search_row(self, roots: list[int], target_title: str) -> tuple[int | None, bool]:
+    def _unique_search_row(
+        self, roots: list[int], target_title: str, *, require_identifier: bool = True
+    ) -> tuple[int | None, bool]:
         """Return (retained search row, ambiguous) for a target title.
 
-        Only elements whose AXIdentifier starts with ``gemini_search_row_`` count: generic
-        title text would match several result rows and pressing one is not the row action.
+        With ``require_identifier`` only ``gemini_search_row_*`` elements count; otherwise
+        any clickable row inside the search overlay qualifies. The caller must walk only
+        the overlay in that mode: the main window also contains transcript text.
         """
-        found: list[int] = []
+        exact: list[int] = []
+        prefix: list[int] = []
+
+        def _add(bucket: list[int], el: int) -> None:
+            if not any(self.cf.CFEqual(el, other) for other in bucket):
+                self.cf.CFRetain(el)
+                bucket.append(el)
 
         def _collect(el: int, role: str) -> bool:
-            if not self._get_str(el, "AXIdentifier").startswith("gemini_search_row_"):
+            ident = self._get_str(el, "AXIdentifier")
+            if require_identifier:
+                if not ident.startswith("gemini_search_row_"):
+                    return False
+            elif role not in ("AXButton", "AXRow", "AXMenuItem"):
                 return False
             raw = self._get_str(el, "AXDescription").strip() or self._get_str(
                 el, "AXTitle"
             ).strip()
             desc = parse_sidebar_row_label(raw)["title"] if raw else ""
-            matched = bool(desc) and (
-                titles_equal(desc, target_title) or titles_ellipsis_match(desc, target_title)
-            )
-            if not matched and desc:
+            if not desc:
+                return False
+            matched_exact = titles_equal(desc, target_title)
+            if not matched_exact:
                 # Result rows may append a date/section after the title ("Weekly Sync、昨天");
-                # the title itself is the prefix before the separator.
-                stem = target_title.rstrip("….").strip()
+                # the title itself is the normalized prefix before the separator.
+                stem = normalize_title_text(target_title).rstrip("….").strip()
                 if stem:
-                    matched = desc.startswith(stem + "、") or desc.startswith(
-                        stem + ","
-                    ) or desc.startswith(stem + "，")
-            if matched:
-                if not any(self.cf.CFEqual(el, other) for other in found):
-                    self.cf.CFRetain(el)
-                    found.append(el)
+                    matched_exact = (
+                        desc.startswith(stem + "、")
+                        or desc.startswith(stem + ",")
+                        or desc.startswith(stem + "，")
+                    )
+            if matched_exact:
+                _add(exact, el)
+            elif titles_ellipsis_match(desc, target_title):
+                _add(prefix, el)
             return False
+
+        def _release(items: list[int], keep: int | None = None) -> None:
+            for el in items:
+                if el != keep:
+                    self.cf.CFRelease(el)
 
         try:
             for root in roots:
                 self._walk(root, _collect, skip_outline=False, max_depth=14, max_nodes=900)
-                if found:
+                if exact or prefix:
                     break
-            if len(found) > 1:
-                for el in found:
-                    self.cf.CFRelease(el)
+            if target_title.endswith(("…", "...")):
+                combined = [*exact, *prefix]
+                if len(combined) > 1:
+                    _release(combined)
+                    return None, True
+                return (combined[0] if combined else None), False
+            if exact:
+                if len(exact) > 1:
+                    _release(exact)
+                    _release(prefix)
+                    return None, True
+                _release(exact, keep=exact[0])
+                _release(prefix)
+                return exact[0], False
+            if len(prefix) > 1:
+                _release(prefix)
                 return None, True
-            return (found[0] if found else None), False
+            return (prefix[0] if prefix else None), False
         except Exception:
-            for el in found:
-                self.cf.CFRelease(el)
+            _release(exact)
+            _release(prefix)
             raise
 
     def _ellipsis_title_ambiguous(self, pid: int, target: str) -> bool:
@@ -1776,11 +1816,14 @@ class MacOSAXBridge:
                             try:
                                 if fast_result in ("exact_unpressed", "ellipsis_unpressed"):
                                     probe = _try_press_in_batch(all_btns, press=False)
-                                    if fast_result == "exact_unpressed" or target.endswith(
-                                        ("…", "...")
-                                    ):
+                                    if target.endswith(("…", "...")):
                                         # A second matching row answers to the same title.
                                         if probe:
+                                            return False, "ambiguous_title"
+                                    elif fast_result == "exact_unpressed":
+                                        # The exact row failed to switch; deeper prefix rows
+                                        # are other chats, so retry via menu/search instead.
+                                        if probe == "match_exact" or probe == "match_ambiguous":
                                             return False, "ambiguous_title"
                                     elif probe == "match_exact":
                                         # A full target's exact row sits deeper; the failed
@@ -2009,10 +2052,9 @@ class MacOSAXBridge:
                     )
                     if btn is not None:
                         try:
-                            if not self._get_bool(btn, "AXEnabled", True):
-                                return True
-                            self.perform_action(btn, "AXPress")
-                            pressed_button = True
+                            if self._get_bool(btn, "AXEnabled", True):
+                                self.perform_action(btn, "AXPress")
+                                pressed_button = True
                         finally:
                             self.cf.CFRelease(btn)
                 finally:
@@ -2049,10 +2091,9 @@ class MacOSAXBridge:
                         )
                         if item is not None:
                             try:
-                                if not self._get_bool(item, "AXEnabled", True):
-                                    return True
-                                self.perform_action(item, "AXPress")
-                                attempted = True
+                                if self._get_bool(item, "AXEnabled", True):
+                                    self.perform_action(item, "AXPress")
+                                    attempted = True
                             finally:
                                 self.cf.CFRelease(item)
                     finally:

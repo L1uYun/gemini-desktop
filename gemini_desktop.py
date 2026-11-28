@@ -204,6 +204,10 @@ def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
         raise GeminiCLIError("write_failed", f"Could not create a temporary file next to {path}: {exc}") from exc
     try:
         try:
+            os.fchmod(fd, mode)
+        except OSError:
+            pass
+        try:
             view = memoryview(payload)
             while view:
                 written = os.write(fd, view)
@@ -925,7 +929,7 @@ class GeminiDesktopClient:
             wanted = set(self.resolve_chat_titles(requested_title)) if requested_title else set()
             if requested_title:
                 wanted.add(requested_title)
-            if not current or not any(self._title_matches(w, current) for w in wanted):
+            if not current or not any(gemini_ax.titles_equal(w, current) for w in wanted):
                 # Dispatch will refuse to show a hidden window; don't touch the global model.
                 return None
         if not drv.has_usable_main_window(pid):
@@ -2000,7 +2004,9 @@ class GeminiDesktopClient:
                     for recent in self._recent_chat_titles(drv, pid, limit=5):
                         if _title_is_candidate(recent):
                             continue
-                        ok_try, _, reason_try = self._open_any_title(drv, pid, [recent])
+                        ok_try, opened_title, reason_try = self._open_any_title(
+                            drv, pid, [recent]
+                        )
                         if not ok_try:
                             continue
                         cand_probe = drv.poll_conversation(pid)
@@ -2012,10 +2018,11 @@ class GeminiDesktopClient:
                             ok_open = True
                             open_reason = reason_try
                             probe = cand_probe
+                            resolved = opened_title or recent
                             self.save_alias_safe(
-                                str(record.get("requestedChat") or chat_title), recent
+                                str(record.get("requestedChat") or chat_title), resolved
                             )
-                            candidates = [recent, *candidates]
+                            candidates = [resolved, *candidates]
                             return
 
                 if (
