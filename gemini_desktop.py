@@ -239,11 +239,17 @@ def atomic_write_json(path: Path, value: Any) -> None:
 @contextmanager
 def file_lock(path: Path, nonblocking: bool = False) -> Iterator[None]:
     no_symlink(path.parent)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise GeminiCLIError("lock_unavailable", f"Could not open lock {path}: {exc}") from exc
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        except OSError as exc:
+            raise GeminiCLIError("lock_unavailable", f"Could not lock {path}: {exc}") from exc
         yield
     finally:
         try:
@@ -568,13 +574,18 @@ class GeminiDesktopClient:
     def setup(self) -> None:
         os.umask(0o077)
         no_symlink(self.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.state_dir, 0o700)
-        for sub in ("tasks", "outbox", "done"):
-            d = self.state_dir / sub
-            no_symlink(d)
-            d.mkdir(parents=True, exist_ok=True)
-            os.chmod(d, 0o700)
+        try:
+            self.state_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.state_dir, 0o700)
+            for sub in ("tasks", "outbox", "done"):
+                d = self.state_dir / sub
+                no_symlink(d)
+                d.mkdir(parents=True, exist_ok=True)
+                os.chmod(d, 0o700)
+        except OSError as exc:
+            raise GeminiCLIError(
+                "state_dir_unavailable", f"Could not prepare state directory {self.state_dir}: {exc}"
+            ) from exc
 
     def ax(self) -> Any:
         if self._ax_driver is not None:
@@ -782,19 +793,6 @@ class GeminiDesktopClient:
             raise GeminiCLIError("model_unavailable", "Could not read the current model from Gemini.app.")
         return name
 
-    def _press_model_menu(self, direction: str) -> None:
-        """Press Edit -> Next/Previous Model through System Events (direct AXPress on the menu item hangs)."""
-        if direction == "prev":
-            pairs = (("编辑", "上一个模型"), ("Edit", "Previous Model"))
-        else:
-            pairs = (("编辑", "下一个模型"), ("Edit", "Next Model"))
-        drv, pid = self.require_ready_gui()
-        # The menu press is a global UI action (System Events); without the shared UI lock it
-        # can interleave with another process opening Folders/rename or switching chats.
-        with self.ui_lock():
-            with focus_guard(drv, pid):
-                self._press_model_menu_unlocked(pairs)
-
     def _press_model_menu_unlocked(self, pairs: tuple[tuple[str, str], ...]) -> None:
         last_err = ""
         for menubar, item in pairs:
@@ -827,16 +825,26 @@ class GeminiDesktopClient:
 
     def _cycle_model_to(self, target: str, *, direction: str = "next", max_steps: int = 8) -> tuple[str, int]:
         target_l = target.strip().lower()
+        pairs = (
+            (("编辑", "上一个模型"), ("Edit", "Previous Model"))
+            if direction == "prev"
+            else (("编辑", "下一个模型"), ("Edit", "Next Model"))
+        )
+        drv, pid = self.require_ready_gui()
         seen: list[str] = []
-        for step in range(max_steps):
-            self._press_model_menu(direction)
-            time.sleep(0.35)
-            name = self.current_model()
-            if name.lower() == target_l:
-                return name, step + 1
-            if seen and name == seen[-1]:
-                continue
-            seen.append(name)
+        # Hold the shared UI lock across the whole cycle: pressing one step, releasing, and
+        # re-reading lets another process insert its own step and makes both miss the target.
+        with self.ui_lock():
+            with focus_guard(drv, pid):
+                for step in range(max_steps):
+                    self._press_model_menu_unlocked(pairs)
+                    time.sleep(0.35)
+                    name = drv.get_selected_model(pid) or ""
+                    if name.lower() == target_l:
+                        return name, step + 1
+                    if seen and name == seen[-1]:
+                        continue
+                    seen.append(name)
         raise GeminiCLIError(
             "model_not_found",
             f"Model '{target}' not reachable after {max_steps} steps; saw: {', '.join(seen) or '(none)'}.",
@@ -1033,7 +1041,7 @@ class GeminiDesktopClient:
             if not isinstance(rec, dict) or rec.get("status") != "in_flight":
                 continue
             tid = str(rec.get("taskId") or "")
-            if not tid:
+            if not tid or not TASK_ID_RE.fullmatch(tid):
                 continue
             stamp = rec.get("updatedAt") or rec.get("createdAt")
             try:
@@ -1065,6 +1073,8 @@ class GeminiDesktopClient:
                     # updatedAt or raised the task to needs_attention since our first read.
                     if current.get("status") != "in_flight":
                         return False
+                    if (self.state_dir / "outbox" / f"{tid}.json").exists():
+                        return False
                     stamp2 = current.get("updatedAt") or current.get("createdAt")
                     try:
                         when2 = datetime.fromisoformat(str(stamp2).replace("Z", "+00:00"))
@@ -1072,7 +1082,7 @@ class GeminiDesktopClient:
                         return True
                     return (datetime.now(timezone.utc) - when2).total_seconds() >= _cutoff
 
-                self.update_task(
+                updated = self.update_task(
                     tid,
                     {
                         "status": "abandoned",
@@ -1084,6 +1094,9 @@ class GeminiDesktopClient:
                     base_record=rec,
                     guard=_still_stale,
                 )
+                if updated.get("status") != "abandoned":
+                    entry["action"] = "skip"
+                    entry["reason"] = "changed_during_reconcile"
             out.append(entry)
         return out
 
@@ -1151,6 +1164,12 @@ class GeminiDesktopClient:
                 title_settle=TITLE_REWRITE_SETTLE_SEC,
             )
         if not ok:
+            if detail == "init_requires_confirmation":
+                raise GeminiCLIError(
+                    "needs_attention",
+                    f"New chat is waiting on a manual confirmation card ({final_title}).",
+                    exit_code=EXIT_NEEDS_ATTENTION,
+                )
             raise GeminiCLIError(final_title or "create_chat_failed", f"Failed to create chat: {final_title} ({detail})")
         if detail == "auto_title_pending":
             # Async dispatch returned before Gemini named the chat; keep addressing it by the
@@ -1409,13 +1428,13 @@ class GeminiDesktopClient:
         if self.task_file(tid).exists():
             raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
 
-        self._align_default_model()
         ws_path_eff: str | None = None
         if workspace:
             p = Path(workspace).expanduser().resolve()
             if not p.is_dir():
                 raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
             ws_path_eff = str(p)
+        self._align_default_model()
         # Hold the per-task lock across submit and the record write. Checking existence
         # and writing the record in separate lock blocks let two racers with the same
         # --task-id both reach Gemini before the duplicate was detected.
@@ -1811,11 +1830,11 @@ class GeminiDesktopClient:
         # process, so an in-memory timer restarts at every check and a plain `poll` never
         # settles. Persist the idle start on the record instead.
         idle_wall = record.get("idleSince")
-        if effective_grace > 0 and not idle_wall:
+        needs_attention_now = record.get("status") == "needs_attention"
+        if effective_grace > 0 and not idle_wall and not needs_attention_now:
             _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
-            _clear_stale_attention()
             return record
-        if idle_wall and effective_grace > 0:
+        if idle_wall and effective_grace > 0 and not needs_attention_now:
             try:
                 since = datetime.fromisoformat(str(idle_wall).replace("Z", "+00:00"))
                 elapsed = (datetime.now(timezone.utc) - since).total_seconds()
@@ -1825,10 +1844,8 @@ class GeminiDesktopClient:
                 # A wall-clock jump backwards makes elapsed negative forever; restart the
                 # grace window instead of waiting for a timestamp in the future.
                 _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
-                _clear_stale_attention()
                 return record
             if elapsed < effective_grace:
-                _clear_stale_attention()
                 return record
 
         # Re-check outbox right before touching UI
@@ -2020,8 +2037,10 @@ class GeminiDesktopClient:
             # the stability window below decides completion.
             if not raw_mode:
                 return record
-            base_blob = "\n".join(str(c) for c in (record.get("baselineChunks") or []))
-            if not reply_text.strip() or reply_text.strip() in base_blob:
+            baseline_texts = {
+                str(c).strip() for c in (record.get("baselineChunks") or [])
+            }
+            if not reply_text.strip() or reply_text.strip() in baseline_texts:
                 return record
 
         # Explicit DONE sentinel with not-busy state is authoritative on both one-shot and --wait.
@@ -2817,6 +2836,12 @@ def main(argv: list[str] | None = None, *, ax_driver: Any = None) -> int:
         else:
             print(f"Error [{exc.code}]: {exc.message}", file=sys.stderr)
         return exc.exit_code
+    except OSError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": "os_error", "message": str(exc)}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Error [os_error]: {exc}", file=sys.stderr)
+        return EXIT_ERROR
     except KeyboardInterrupt:
         if as_json:
             print(json.dumps({"ok": False, "error": "interrupted", "message": "Interrupted by user"}, ensure_ascii=False))

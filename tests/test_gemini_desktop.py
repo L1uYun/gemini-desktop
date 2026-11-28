@@ -704,14 +704,18 @@ class TestModelSwitch(unittest.TestCase):
         self.state_dir = Path(self.tmp.name) / "state"
         self.drv = FakeAXDriver()
 
-        def fake_press(_instance: object, direction: str) -> None:
+        def fake_press(_instance: object, pairs) -> None:
+            direction = "next" if "下一个" in pairs[0][1] or "Next" in pairs[0][1] else "prev"
             cycle = self.drv.model_cycle
             idx = cycle.index(self.drv.model)
             step = 1 if direction == "next" else -1
             self.drv.model = cycle[(idx + step) % len(cycle)]
 
         self._patcher = patch.object(
-            gd.GeminiDesktopClient, "_press_model_menu", autospec=True, side_effect=fake_press
+            gd.GeminiDesktopClient,
+            "_press_model_menu_unlocked",
+            autospec=True,
+            side_effect=fake_press,
         )
         self._patcher.start()
         self.addCleanup(self._patcher.stop)
@@ -1667,7 +1671,9 @@ class _MenuStub(gd.gemini_ax.MacOSAXBridge):
     def __init__(self, full_title: str) -> None:
         self.full_title = full_title
         self.pressed = False
-        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+        self.cf = types.SimpleNamespace(
+            CFRelease=lambda ref: None, CFRetain=lambda ref: None
+        )
 
     def _copy_attr(self, el, name):  # type: ignore[override]
         return 5 if name == "AXMenuBar" else 0
@@ -1681,6 +1687,10 @@ class _MenuStub(gd.gemini_ax.MacOSAXBridge):
 
     def _get_str(self, el, name):  # type: ignore[override]
         return self.full_title if (el == 7 and name == "AXTitle") else ""
+
+    def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
+        visitor(7, "AXMenuItem")
+        return False
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
         self.pressed = True
@@ -2173,3 +2183,212 @@ class TestR7Regressions(unittest.TestCase):
             code = gd.cmd_poll(client, args)
         self.assertEqual(code, gd.EXIT_NEEDS_ATTENTION)
         self.assertIn('"confirmationCard": "ActionCardRemyConfirmationCard"', out.getvalue())
+
+
+class _MenuMultiStub(_MenuStub):
+    def __init__(self, titles: list[str]) -> None:
+        super().__init__(titles[0] if titles else "")
+        self.titles = titles
+
+    def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
+        for idx in range(len(self.titles)):
+            visitor(100 + idx, "AXMenuItem")
+        return False
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        if name != "AXTitle" or el < 100 or el - 100 >= len(self.titles):
+            return ""
+        return self.titles[el - 100]
+
+    def get_window_title(self, pid: int):  # type: ignore[override]
+        # A successful press switches to the first item's full title; keep the pre-press
+        # title distinct so the prefix guard can judge properly.
+        return self.titles[0] if self.pressed else "Other chat"
+
+
+class _ChipStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self, nodes: list[tuple[int, str]], attrs: dict, texts: dict) -> None:
+        self.nodes = nodes
+        self.attrs = attrs
+        self.texts = texts
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
+        for el, role in self.nodes:
+            visitor(el, role)
+        return False
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        return self.attrs.get((el, name), "")
+
+    def _collect_texts(self, el, max_depth=2):  # type: ignore[override]
+        return self.texts.get(el, [])
+
+
+class TestR8Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, chat: str = "Reviewer") -> dict:
+        return {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat,
+            "requestedChat": chat,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+
+    def test_chats_menu_does_not_guess_between_shared_prefix_items(self) -> None:
+        bridge = _MenuMultiStub(
+            ["Very Long Project Audit Round 1", "Very Long Project Audit Round 2"]
+        )
+        self.assertFalse(
+            bridge._press_menubar_conversation(1, 2, "Very Long Project Audit…")
+        )
+        self.assertFalse(bridge.pressed)
+
+    def test_already_open_ellipsis_refuses_an_ambiguous_target(self) -> None:
+        target = "Very Long Project Audit…"
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=["Very Long Project Audit Round 1…", "Very Long Project Audit Round 2…"],
+            initial_title="Very Long Project Audit Round 1",
+        )
+        ok, reason = bridge.open_conversation(1, target, deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+
+    def test_needs_attention_with_timeout_shorter_than_grace_still_returns_exit_3(self) -> None:
+        drv = FakeAXDriver()
+        tid = "20261128-180000-aaaaaa"
+        drv.active_title = "Reviewer"
+        drv.poll_states["Reviewer"] = [{
+            "has_window": True, "window_title": "Reviewer", "busy": False,
+            "confirmation_card": "ActionCardRemyConfirmationCard",
+            "has_copy_button": False, "chunks": [], "text": "", "truncated": False,
+        }]
+        client = self._client(drv)
+        client.setup()
+        rec = self._record(tid)
+        rec["status"] = "needs_attention"
+        rec["confirmationCard"] = "ActionCardRemyConfirmationCard"
+        gd.atomic_write_json(client.task_file(tid), rec)
+        code, res = client.wait_for_task(tid, timeout=1.0, poll_interval=0.2, grace_seconds=2.0)
+        self.assertEqual(code, gd.EXIT_NEEDS_ATTENTION, res)
+        self.assertEqual(client.load_task(tid).get("status"), "needs_attention")
+
+    def test_multiline_titles_still_parse_badges(self) -> None:
+        import gemini_ax
+        cases = [
+            ("“第一行\n第二行”，进行中", "第一行\n第二行", "in_progress"),
+            ('"Line 1\nLine 2", In progress', "Line 1\nLine 2", "in_progress"),
+            ("第一行\n第二行，进行中", "第一行\n第二行", "in_progress"),
+        ]
+        for raw, title, badge in cases:
+            parsed = gemini_ax.parse_sidebar_row_label(raw)
+            self.assertEqual(parsed["title"], title, raw)
+            self.assertEqual(parsed["badge"], badge, raw)
+
+    def test_bare_folder_name_in_transcript_is_not_an_attached_chip(self) -> None:
+        attrs = {(10, "AXValue"): "project", (10, "AXDescription"): "", (10, "AXTitle"): "", (10, "AXIdentifier"): ""}
+        generic = _ChipStub([(10, "AXGroup")], attrs, {})
+        self.assertFalse(generic._has_folder_chip(1, "/Users/me/work/project", "project"))
+        chip_attrs = {(11, "AXIdentifier"): "folder-chip", (11, "AXDescription"): "", (11, "AXTitle"): "", (11, "AXValue"): ""}
+        chip = _ChipStub([(11, "AXGroup")], chip_attrs, {11: ["project"]})
+        self.assertTrue(chip._has_folder_chip(1, "/Users/me/work/project", "project"))
+        # Live shape: an anonymous button whose description is only the folder name.
+        live_attrs = {
+            (12, "AXIdentifier"): "",
+            (12, "AXDescription"): "project",
+            (12, "AXTitle"): "",
+            (12, "AXValue"): "",
+        }
+        live = _ChipStub([(12, "AXButton")], live_attrs, {})
+        self.assertTrue(live._has_folder_chip(1, "/Users/me/work/project", "project"))
+
+    def test_lock_symlink_becomes_a_structured_cli_error(self) -> None:
+        state = Path(self.tmp.name) / "locked-state"
+        state.mkdir()
+        (state / ".config.lock").symlink_to(state / "missing.lock")
+        out = io.StringIO()
+        with patch("sys.stdout", out):
+            code = gd.main(
+                ["--state-dir", str(state), "model", "--clear-default", "--json"],
+                ax_driver=FakeAXDriver(),
+            )
+        self.assertEqual(code, gd.EXIT_ERROR)
+        self.assertIn("lock_unavailable", out.getvalue())
+
+    def test_reconcile_reports_skip_when_the_guarded_write_is_refused(self) -> None:
+        client = self._client()
+        client.setup()
+        tid = "20261128-180000-bbbbbb"
+        old = (datetime.now(timezone.utc) - timedelta(hours=5)).isoformat()
+        rec = self._record(tid)
+        rec["updatedAt"] = old
+        rec["createdAt"] = old
+        gd.atomic_write_json(client.task_file(tid), rec)
+        original = client.update_task
+
+        def racing_update(task_id, updates, **kwargs):
+            # Another process refreshes the record between our read and the guarded write.
+            original(task_id, {"updatedAt": gd.now_iso()})
+            return original(task_id, updates, **kwargs)
+
+        with patch.object(client, "update_task", side_effect=racing_update):
+            entries = client.reconcile_tasks(2 * 3600, apply=True)
+        self.assertEqual(entries[0]["action"], "skip")
+        self.assertEqual(entries[0]["reason"], "changed_during_reconcile")
+        self.assertEqual(client.load_task(tid).get("status"), "in_flight")
+
+    def test_raw_short_reply_equal_to_a_baseline_substring_is_kept(self) -> None:
+        drv = FakeAXDriver()
+        tid = "20261128-180000-cccccc"
+        drv.active_title = "Reviewer"
+        drv.poll_states["Reviewer"] = [{
+            "has_window": True, "window_title": "Reviewer", "busy": False,
+            "confirmation_card": None, "has_copy_button": True,
+            "chunks": ["hi", "OK"], "text": "hiOK", "truncated": False,
+        }]
+        client = self._client(drv)
+        client.setup()
+        rec = self._record(tid)
+        rec.update({
+            "rawMode": True,
+            "sentMessage": "hi",
+            "baselineTextLen": 5000,
+            "baselineChunks": ["Prior reply: OK"],
+        })
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertTrue(out.get("lastReplyHash"))
+
+    def test_initialize_confirmation_card_returns_exit_3(self) -> None:
+        drv = FakeAXDriver()
+        drv.create_task_conversation = lambda *a, **kw: (
+            False, "Clarifying questions", "init_requires_confirmation"
+        )
+        client = self._client(drv)
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.create_chat("New Chat", rename=False, wait_for_reply=False)
+        self.assertEqual(ctx.exception.exit_code, gd.EXIT_NEEDS_ATTENTION)
+
+    def test_bad_workspace_is_rejected_before_model_alignment(self) -> None:
+        drv = FakeAXDriver()
+        drv.active_title = "Reviewer"
+        client = self._client(drv)
+        with patch.object(client, "_align_default_model", side_effect=AssertionError("must not run")):
+            with self.assertRaises(gd.GeminiCLIError) as ctx:
+                client.dispatch_task("Reviewer", "hi", workspace="/no/such/dir/xyz")
+        self.assertEqual(ctx.exception.code, "workspace_not_found")

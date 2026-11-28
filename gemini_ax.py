@@ -148,9 +148,9 @@ _BADGE_MAP = {
     "Ready": "ready",
 }
 _BADGE_ALT = "|".join(re.escape(k) for k in sorted(_BADGE_MAP, key=len, reverse=True))
-_QUOTED_BADGE_ZH_RE = re.compile(r"^“(.+)”，(" + _BADGE_ALT + r")$")
-_QUOTED_BADGE_EN_RE = re.compile(r'^"(.+)",\s*(' + _BADGE_ALT + r")$")
-_PLAIN_BADGE_RE = re.compile(r"^(.+?)[，,]\s*(" + _BADGE_ALT + r")$")
+_QUOTED_BADGE_ZH_RE = re.compile(r"^“(.+)”，(" + _BADGE_ALT + r")$", re.DOTALL)
+_QUOTED_BADGE_EN_RE = re.compile(r'^"(.+)",\s*(' + _BADGE_ALT + r")$", re.DOTALL)
+_PLAIN_BADGE_RE = re.compile(r"^(.+?)[，,]\s*(" + _BADGE_ALT + r")$", re.DOTALL)
 
 
 def parse_model_label(raw: str) -> str | None:
@@ -1131,9 +1131,9 @@ class MacOSAXBridge:
                         self.cf.CFRelease(btn)
                         continue
                     seen_filter = True
-                results.append((btn, parsed))
                 if max_items is not None and len(results) >= max_items:
                     break
+                results.append((btn, parsed))
             handed_off = True
             return results
         finally:
@@ -1226,25 +1226,6 @@ class MacOSAXBridge:
             self.cf.CFRelease(app_el)
 
     def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:
-        target_stem = ""
-        if target_title.endswith(("…", "...")):
-            target_stem = normalize_title_text(target_title).rstrip("….").strip()
-            if len(target_stem) < 10:
-                target_stem = ""
-
-        def _menu_title_matches(el: int, role: str) -> bool:
-            if role != "AXMenuItem":
-                return False
-            title = self._get_str(el, "AXTitle").strip()
-            if titles_equal(title, target_title):
-                return True
-            if target_stem and title_starts_with(title, target_stem):
-                return True
-            if title.endswith(("…", "...")):
-                stem = normalize_title_text(title).rstrip("….").strip()
-                return len(stem) >= 10 and title_starts_with(target_title, stem)
-            return False
-
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
             return False
@@ -1258,22 +1239,46 @@ class MacOSAXBridge:
             if chat_menu is None:
                 return False
             try:
-                item = self._find_element(
-                    chat_menu,
-                    _menu_title_matches,
-                    skip_outline=False,
-                    max_depth=4,
-                )
-                if item is None:
+                items: list[tuple[int, str]] = []
+
+                def _collect(el: int, role: str) -> bool:
+                    if role == "AXMenuItem":
+                        items.append((el, self._get_str(el, "AXTitle").strip()))
                     return False
+
+                self._walk(chat_menu, _collect, skip_outline=False, max_depth=4)
+                exact = [(el, title) for el, title in items if titles_equal(title, target_title)]
+                ellipsis = [
+                    (el, title) for el, title in items if titles_ellipsis_match(title, target_title)
+                ]
+                chosen: int | None = None
+                expected_prefix = ""
+                if exact:
+                    chosen = exact[0][0]
+                elif len(ellipsis) == 1:
+                    chosen = ellipsis[0][0]
+                    for cand in (ellipsis[0][1], target_title):
+                        if cand.endswith(("…", "...")):
+                            stem = normalize_title_text(cand).rstrip("….").strip()
+                            if len(stem) >= 10:
+                                expected_prefix = stem
+                                break
+                if chosen is None:
+                    return False
+                self.cf.CFRetain(chosen)
                 try:
                     # AXMenuItem presses can report a non-zero code while still switching;
-                    # only an observed title change counts.
+                    # only an observed title change counts. Truncated labels are ambiguous
+                    # unless exactly one menu item matches, same as the sidebar.
                     return self._press_and_confirm_title(
-                        pid, item, target_title, expected_prefix=target_stem, timeout_s=0.8
+                        pid,
+                        chosen,
+                        target_title,
+                        expected_prefix=expected_prefix,
+                        timeout_s=0.8,
                     )
                 finally:
-                    self.cf.CFRelease(item)
+                    self.cf.CFRelease(chosen)
             finally:
                 self.cf.CFRelease(chat_menu)
         finally:
@@ -1441,6 +1446,36 @@ class MacOSAXBridge:
                 print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
 
+    def _ellipsis_title_ambiguous(self, pid: int, target: str) -> bool:
+        """True when the sidebar lists more than one title matching an ellipsized target."""
+        app_el = self._app_el(pid)
+        try:
+            win = self._find_main_window(app_el)
+            if not win:
+                return False
+            try:
+                outline = self._ensure_sidebar_open(pid, win)
+                if outline is None:
+                    return False
+                try:
+                    rows = self._iter_sidebar_buttons(outline, max_items=80)
+                    try:
+                        stems = {
+                            normalize_title_text(parsed["title"])
+                            for _, parsed in rows
+                            if titles_ellipsis_match(parsed["title"], target)
+                        }
+                        return len(stems) > 1
+                    finally:
+                        for btn, _ in rows:
+                            self.cf.CFRelease(btn)
+                finally:
+                    self.cf.CFRelease(outline)
+            finally:
+                self.cf.CFRelease(win)
+        finally:
+            self.cf.CFRelease(app_el)
+
     def _press_and_confirm_title(
         self,
         pid: int,
@@ -1503,6 +1538,8 @@ class MacOSAXBridge:
         if titles_equal(cur or "", target):
             return True, "already_open"
         if cur and titles_ellipsis_match(cur, target):
+            if self._ellipsis_title_ambiguous(pid, target):
+                return False, "ambiguous_title"
             return True, "already_open_ellipsis"
 
         # Switching conversations presses UI; a hidden or minimised window would be
@@ -1945,10 +1982,31 @@ class MacOSAXBridge:
                     except OSError:
                         pass
             if role in ("AXButton", "AXGroup"):
-                for cand in (self._get_str(el, "AXValue").strip(), title, desc):
-                    if cand in (target_dir, target_name, f"Remove {target_name}", f"移除 {target_name}", f"Connected folder: {target_name}"):
+                value = self._get_str(el, "AXValue").strip()
+                for cand in (value, title, desc):
+                    # Bare name matches are not proof: a transcript node that happens to equal
+                    # the folder name is not an attachment chip. Only the chip identifier
+                    # branch above may trust the short name.
+                    if cand in (
+                        target_dir,
+                        f"Remove {target_name}",
+                        f"移除 {target_name}",
+                        f"Connected folder: {target_name}",
+                    ):
                         matched = True
                         return True
+                # The live chip is an anonymous AXButton whose description is just the folder
+                # name (verified on Gemini 2026-11). Accept that exact shape, but never a
+                # generic group or a labelled transcript button.
+                if (
+                    role == "AXButton"
+                    and not ident
+                    and not value
+                    and not title
+                    and desc == target_name
+                ):
+                    matched = True
+                    return True
             return False
 
         self._walk(win_el, _visit, skip_outline=True, max_depth=12)
