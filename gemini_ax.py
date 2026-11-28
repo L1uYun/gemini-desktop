@@ -1450,6 +1450,7 @@ class MacOSAXBridge:
                         desc == target_title
                         or desc.startswith(target_title + "、")
                         or desc.startswith(target_title + ",")
+                        or desc.startswith(target_title + "，")
                     ):
                         return True
                     for attr in ("AXTitle", "AXDescription", "AXValue"):
@@ -1529,7 +1530,7 @@ class MacOSAXBridge:
                 # Result rows may append a date/section after the title ("Weekly Sync、昨天");
                 # the title itself is the prefix before the separator.
                 stem = target_title.rstrip("….").strip()
-                if len(stem) >= 10:
+                if stem:
                     matched = desc.startswith(stem + "、") or desc.startswith(
                         stem + ","
                     ) or desc.startswith(stem + "，")
@@ -1614,6 +1615,7 @@ class MacOSAXBridge:
                     return True
                 if (
                     expected_prefix
+                    and target.endswith(("…", "..."))
                     and title_starts_with(cur, expected_prefix)
                     and not title_starts_with(title_before or "", expected_prefix)
                 ):
@@ -1722,11 +1724,11 @@ class MacOSAXBridge:
                                     not exact_hits and len(ellipsis_hits) > 1
                                 )
                             if ambiguous:
-                                return "ambiguous" if press else "match_found"
+                                return "ambiguous" if press else "match_ambiguous"
                             if not exact_hits and not ellipsis_hits:
                                 return ""
                             if not press:
-                                return "match_found"
+                                return "match_exact" if exact_hits else "match_ellipsis"
 
                             if len(exact_hits) == 1:
                                 stem = _stem(exact_hits[0][1])
@@ -1735,14 +1737,14 @@ class MacOSAXBridge:
                                 # A unique row matched but the press did not switch. Any
                                 # further matching row (in the resumed scan) would make the
                                 # target ambiguous, so the caller must know one was seen.
-                                return "candidate_unpressed"
+                                return "exact_unpressed"
 
                             if len(ellipsis_hits) == 1:
                                 if _press_and_verify(
                                     ellipsis_hits[0][0], _stem(ellipsis_hits[0][1])
                                 ):
                                     return "sidebar_ellipsis"
-                                return "candidate_unpressed"
+                                return "ellipsis_unpressed"
                             return ""
 
                         # Fast pass: check the first 80 sidebar rows (~40ms) before the rest.
@@ -1767,21 +1769,33 @@ class MacOSAXBridge:
                                 outline, max_items=None, start_row=80
                             )
                             try:
-                                deep_result = _try_press_in_batch(
-                                    all_btns, press=fast_result != "candidate_unpressed"
-                                )
+                                if fast_result in ("exact_unpressed", "ellipsis_unpressed"):
+                                    probe = _try_press_in_batch(all_btns, press=False)
+                                    if fast_result == "exact_unpressed" or target.endswith(
+                                        ("…", "...")
+                                    ):
+                                        # A second matching row answers to the same title.
+                                        if probe:
+                                            return False, "ambiguous_title"
+                                    elif probe == "match_exact":
+                                        # A full target's exact row sits deeper; the failed
+                                        # fast hit was only another chat sharing the prefix.
+                                        deep_result = _try_press_in_batch(all_btns)
+                                        if deep_result == "ambiguous":
+                                            return False, "ambiguous_title"
+                                        if deep_result in ("sidebar", "sidebar_ellipsis"):
+                                            method = deep_result
+                                    elif probe:
+                                        return False, "ambiguous_title"
+                                else:
+                                    deep_result = _try_press_in_batch(all_btns)
+                                    if deep_result == "ambiguous":
+                                        return False, "ambiguous_title"
+                                    if deep_result in ("sidebar", "sidebar_ellipsis"):
+                                        method = deep_result
                             finally:
                                 for btn, _ in all_btns:
                                     self.cf.CFRelease(btn)
-                            if fast_result == "candidate_unpressed":
-                                # The fast pass's unique match failed to switch; a match
-                                # deeper in the list means two rows answer to this title.
-                                if deep_result == "match_found":
-                                    return False, "ambiguous_title"
-                            elif deep_result == "ambiguous":
-                                return False, "ambiguous_title"
-                            elif deep_result in ("sidebar", "sidebar_ellipsis"):
-                                method = deep_result
                     finally:
                         self.cf.CFRelease(outline)
 

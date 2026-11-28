@@ -2530,7 +2530,7 @@ class TestR12Regressions(unittest.TestCase):
     def test_prefix_only_dedupe_falls_back_to_create(self) -> None:
         drv = _PrefixOpenFailDriver()
         drv.conversations = [
-            {"title": "Gemini Desktop R12 Code Review Part 1…", "pinned": False, "badge": None}
+            {"title": "Gemini Desktop R12 Code Review…", "pinned": False, "badge": None}
         ]
         drv.active_title = "Some other chat"
         client = self._client(drv)
@@ -2548,7 +2548,7 @@ class TestR12Regressions(unittest.TestCase):
         full = "Gemini Desktop R12 Code Review Part 2"
         drv = FakeAXDriver()
         drv.conversations = [
-            {"title": "Gemini Desktop R12 Code Review Part 1…", "pinned": False, "badge": "needs_attention"}
+            {"title": "Gemini Desktop R12 Code Review…", "pinned": False, "badge": "needs_attention"}
         ]
         drv.active_title = "Some other chat"
         client = self._client(drv)
@@ -2917,3 +2917,154 @@ class TestR10Regressions(unittest.TestCase):
         with patch.object(gd.GeminiDesktopClient, "_press_model_menu_unlocked", autospec=True, side_effect=fake_press):
             name, steps = client._cycle_model_to("Oxygen")
         self.assertEqual((name, steps), ("Oxygen", 2))
+
+
+class _PerElementOpenStub(_PagedOpenStub):
+    """Paged sidebar where each row press switches to that row's real window title."""
+
+    def __init__(self, rows: list[str], window_titles: list[str]) -> None:
+        super().__init__(has_sidebar=True, rows=rows)
+        self.window_titles = window_titles
+
+    def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
+        idx = el - 1000
+        self.pressed = True
+        self.pressed_els.append(el)
+        self.after_title = self.window_titles[idx]
+        return -25205
+
+
+class TestR13Regressions(unittest.TestCase):
+    """Guards for the thirteenth review: prefix-only presses must not skip deeper exact
+    rows, hidden already-open chats still get the default model, short titles with date
+    suffixes are ambiguous, and naive ISO timestamps do not crash the JSON contract."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, **extra) -> dict:
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Reviewer",
+            "requestedChat": "Reviewer",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        rec.update(extra)
+        return rec
+
+    def test_prefix_press_does_not_count_for_a_full_target(self) -> None:
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=["My Long Chat Title…"],
+            after_title="My Long Chat Title Part 1",
+        )
+        self.assertFalse(
+            bridge._press_and_confirm_title(
+                1, 100, "My Long Chat Title Part 2", expected_prefix="My Long Chat Title"
+            )
+        )
+
+    def test_full_target_found_deeper_after_a_prefix_row_fails(self) -> None:
+        rows = ["My Long Chat Title…", *[f"Filler chat {i}" for i in range(1, 80)],
+                "My Long Chat Title Part 2"]
+        titles = ["My Long Chat Title Part 1", *[f"Filler chat {i}" for i in range(1, 80)],
+                  "My Long Chat Title Part 2"]
+        bridge = _PerElementOpenStub(rows, titles)
+        ok, method = bridge.open_conversation(1, "My Long Chat Title Part 2", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "sidebar")
+        self.assertEqual(bridge.after_title, "My Long Chat Title Part 2")
+        self.assertIn(1080, bridge.pressed_els)
+
+    def test_hidden_already_open_chat_still_gets_the_default_model(self) -> None:
+        gd.atomic_write_json(self.state_dir / "config.json", {"schemaVersion": 1, "defaultModel": "Neon"})
+        drv = FakeAXDriver()
+        drv.hidden = True
+        drv.model = "Hydrogen"
+        drv.active_title = "Reviewer"
+        client = self._client(drv)
+
+        def fake_press(_instance: object, pairs) -> None:
+            idx = drv.model_cycle.index(drv.model)
+            drv.model = drv.model_cycle[(idx + 1) % len(drv.model_cycle)]
+
+        with patch.object(
+            gd.GeminiDesktopClient, "_press_model_menu_unlocked", autospec=True, side_effect=fake_press
+        ):
+            client._align_default_model("Reviewer")
+        self.assertEqual(drv.model, "Neon")
+
+    def test_hidden_unrelated_chat_does_not_change_the_model(self) -> None:
+        gd.atomic_write_json(self.state_dir / "config.json", {"schemaVersion": 1, "defaultModel": "Neon"})
+        drv = FakeAXDriver()
+        drv.hidden = True
+        drv.model = "Hydrogen"
+        drv.active_title = "Some other chat"
+        client = self._client(drv)
+        self.assertIsNone(client._align_default_model("Reviewer"))
+        self.assertEqual(drv.model, "Hydrogen")
+
+    def test_search_rows_with_short_titles_and_dates_are_ambiguous(self) -> None:
+        stub = _SearchRowStub(
+            [
+                (1, "gemini_search_row_1", "方案审阅、昨天"),
+                (2, "gemini_search_row_2", "方案审阅、上周"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], "方案审阅")
+        self.assertIsNone(hit)
+        self.assertTrue(ambiguous)
+
+    def test_naive_idle_since_does_not_raise_type_error(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-150000-r13idn"
+        rec = self._record(tid, idleSince="2026-11-28T12:00:00")
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=5.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        saved = client.load_task(tid)
+        self.assertNotEqual(saved.get("idleSince"), "2026-11-28T12:00:00")
+        self.assertIsNotNone(
+            datetime.fromisoformat(str(saved["idleSince"]).replace("Z", "+00:00"))
+        )
+
+    def test_naive_stable_since_does_not_raise_type_error(self) -> None:
+        import hashlib
+
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-150001-r13stn"
+        rec = self._record(
+            tid,
+            stableSince="2026-11-28T12:00:00",
+            stableCount=5,
+            lastReplyHash=hashlib.sha256(b"Prior answer").hexdigest(),
+        )
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        saved = client.load_task(tid)
+        self.assertNotEqual(saved.get("stableSince"), "2026-11-28T12:00:00")
+        self.assertIsNotNone(
+            datetime.fromisoformat(str(saved["stableSince"]).replace("Z", "+00:00"))
+        )
+
+    def test_naive_created_at_is_not_treated_as_fresh(self) -> None:
+        rec = self._record("20261129-150002-r13frs", createdAt="2026-11-28T12:00:00")
+        self.assertFalse(gd.GeminiDesktopClient._is_fresh_task(rec))

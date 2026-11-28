@@ -905,22 +905,29 @@ class GeminiDesktopClient:
             return None
         return self.set_model(default_model)
 
-    def _align_default_model(self) -> dict[str, Any] | None:
+    def _align_default_model(self, requested_title: str | None = None) -> dict[str, Any] | None:
         """Apply defaultModel even when Gemini's main window is currently closed.
 
         The model selector only exists while a window exists, so the old order (align, then
-        restore) silently violated the persisted model constraint. A hidden window stays
-        untouched: dispatch will report app_hidden instead of flashing the app to fix a
-        setting that cannot be used anyway.
+        restore) silently violated the persisted model constraint. A hidden window is only
+        usable when the requested chat is already open (switching would be refused); in that
+        case the model is still aligned so the message does not go out under the old model.
         """
         default_model = self.config().get("defaultModel")
         if not isinstance(default_model, str) or not default_model.strip():
             return None
         drv, pid = self.require_ready_gui()
         if drv.is_hidden(pid):
-            # Dispatch refuses a hidden window and reports app_hidden; switching the global
-            # model first would leave a side effect for a command that cannot run.
-            return None
+            try:
+                current = drv.get_window_title(pid) or ""
+            except Exception:
+                return None
+            wanted = set(self.resolve_chat_titles(requested_title)) if requested_title else set()
+            if requested_title:
+                wanted.add(requested_title)
+            if not current or not any(self._title_matches(w, current) for w in wanted):
+                # Dispatch will refuse to show a hidden window; don't touch the global model.
+                return None
         if not drv.has_usable_main_window(pid):
             with self.ui_lock():
                 with focus_guard(drv, pid):
@@ -1289,9 +1296,9 @@ class GeminiDesktopClient:
             return False
         try:
             ts = datetime.fromisoformat(created.replace("Z", "+00:00"))
-        except ValueError:
+            return (datetime.now(timezone.utc) - ts).total_seconds() <= window_sec
+        except (TypeError, ValueError):
             return False
-        return (datetime.now(timezone.utc) - ts).total_seconds() <= window_sec
 
     def _recent_chat_titles(self, drv: Any, pid: int, limit: int = 5) -> list[str]:
         """Recent unpinned chat titles, falling back to the Chats menu in Task mode.
@@ -1466,7 +1473,7 @@ class GeminiDesktopClient:
             if not p.is_dir():
                 raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
             ws_path_eff = str(p)
-        self._align_default_model()
+        self._align_default_model(requested_title)
         # Hold the per-task lock across submit and the record write. Checking existence
         # and writing the record in separate lock blocks let two racers with the same
         # --task-id both reach Gemini before the duplicate was detected.
@@ -1500,14 +1507,26 @@ class GeminiDesktopClient:
                         # menu. Checking only the top-80 sidebar titles duplicated the chat.
                         existing = self._conversation_titles_for_dedupe(drv, pid)
                         wanted = set(self.resolve_chat_titles(requested_title)) | {chat_title}
-                        # Sidebar rows truncate long titles with an ellipsis, so an exact set
-                        # intersection is not enough to prove the chat is missing.
-                        found = bool(wanted & existing) or any(
-                            self._title_matches(w, e)
-                            or self._title_matches(w, e, "sidebar_ellipsis")
-                            for w in wanted
-                            for e in existing
-                        )
+                        # Sidebar rows truncate long titles with an ellipsis, so a prefix can
+                        # prove the chat exists. Remember whether that proof was exact: a
+                        # prefix-only hit may be a different chat and must not block creation
+                        # once opening it fails to verify the requested title.
+                        if force_create:
+                            found = False
+                            prefix_only_match = False
+                        else:
+                            exact_found = any(
+                                gemini_ax.titles_equal(w, e)
+                                for w in wanted
+                                for e in existing
+                            )
+                            found = exact_found or any(
+                                self._title_matches(w, e)
+                                or self._title_matches(w, e, "sidebar_ellipsis")
+                                for w in wanted
+                                for e in existing
+                            )
+                            prefix_only_match = found and not exact_found
                         if not found:
                             if rename_on_create:
                                 # create_chat() takes its own UI lock; leave this one first.
@@ -1548,6 +1567,16 @@ class GeminiDesktopClient:
                                 drv, pid, cand_titles
                             )
                             if not ok_open:
+                                if (
+                                    create_if_missing
+                                    and prefix_only_match
+                                    and open_reason == "title_verification_failed"
+                                ):
+                                    # The dedupe hit was a truncated row of another chat:
+                                    # retry this loop as an explicit create.
+                                    force_create = True
+                                    create_pending = True
+                                    continue
                                 raise GeminiCLIError(open_reason, f"Could not open chat '{chat_title}': {open_reason}")
                             if opened_title and opened_title != chat_title:
                                 self.save_alias_safe(requested_title, opened_title)
@@ -1903,7 +1932,7 @@ class GeminiDesktopClient:
             try:
                 since = datetime.fromisoformat(str(idle_wall).replace("Z", "+00:00"))
                 elapsed = (datetime.now(timezone.utc) - since).total_seconds()
-            except ValueError:
+            except (TypeError, ValueError):
                 # A corrupt timestamp parses as elapsed 0 on every poll; rewrite it so the
                 # grace window can actually elapse instead of holding the task forever.
                 _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
@@ -2152,7 +2181,7 @@ class GeminiDesktopClient:
             try:
                 since = datetime.fromisoformat(stable_since_iso.replace("Z", "+00:00"))
                 elapsed_stable = (datetime.now(timezone.utc) - since).total_seconds()
-            except ValueError:
+            except (TypeError, ValueError):
                 stable_count = 1
                 elapsed_stable = 0.0
                 # Same repair as idleSince: without rewriting the corrupt value the task
