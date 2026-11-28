@@ -705,50 +705,8 @@ class MacOSAXBridge:
                 self.set_hidden(pid, True)
             return True, False
 
-        app_el = self._app_el(pid)
-        try:
-            mb = self._copy_attr(app_el, "AXMenuBar")
-            if not mb:
-                return False, False
-            try:
-                file_menu = self._find_element(
-                    mb,
-                    lambda el, r: r == "AXMenuBarItem" and self._get_str(el, "AXTitle").strip().lower() in ("文件", "file"),
-                    skip_outline=False,
-                    max_depth=3,
-                )
-                root = file_menu if file_menu is not None else mb
-                try:
-                    open_item = self._find_element(
-                        root,
-                        lambda el, r: r == "AXMenuItem" and self._get_str(el, "AXTitle").strip().lower() in ("打开应用", "open app"),
-                        skip_outline=False,
-                        max_depth=5,
-                    )
-                    if open_item is None:
-                        return False, False
-                    try:
-                        if self.perform_action(open_item, "AXPress") != 0:
-                            return False, False
-                    finally:
-                        self.cf.CFRelease(open_item)
-                finally:
-                    if file_menu is not None:
-                        self.cf.CFRelease(file_menu)
-            finally:
-                self.cf.CFRelease(mb)
-        finally:
-            self.cf.CFRelease(app_el)
-
-        deadline = time.monotonic() + max(0.3, wait_s)
-        while time.monotonic() < deadline:
-            if keep_hidden:
-                self.set_hidden(pid, True)
-            if self.has_usable_main_window(pid):
-                if keep_hidden:
-                    self.set_hidden(pid, True)
-                return True, True
-            time.sleep(0.05)
+        # 没有可用窗口时，任何恢复动作（File -> Open App、从 Dock 恢复）都会把 Gemini
+        # 带到前台。宁可返回 no_main_window，也不为了一次成功去闪窗口。
         return False, False
 
     def _find_sidebar_outline(self, win_el: int) -> int | None:
