@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 REPO_DIR = Path(__file__).resolve().parent.parent
@@ -511,6 +512,32 @@ class TestCLIFlows(unittest.TestCase):
         self.assertEqual(record["reply"], part_b)
 
 
+    def test_one_shot_poll_settles_after_grace_elapsed(self) -> None:
+        """A fresh `poll` process must not restart the idle grace clock forever."""
+        tid = "20261128-101010-abc123"
+        client = gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=self.drv)
+        record = client.dispatch_task("Reviewer", "短回复自检", task_id=tid, reply_mode="ax")
+        chunks = [
+            f"[[GEMINI_CLI_START:{tid}]]\n--- TASK ---\n短回复自检",
+            f"ok\n[[GEMINI_CLI_DONE:{tid}]]",
+        ]
+        self.drv.poll_states["Reviewer"] = [
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": chunks,
+                "text": "\n".join(chunks),
+            }
+        ]
+        record["idleSince"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+        out = client.check_task_once(record, runtime_state={})
+        self.assertEqual(out.get("status"), "completed")
+        self.assertEqual(out.get("reply"), "ok")
+
+
 class TestAXThinkingSummaryFilter(unittest.TestCase):
     def test_thinking_summary_heading_detected_vs_user_bubble(self) -> None:
         import gemini_ax
@@ -895,6 +922,28 @@ class TestTitleAddressing(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "app_hidden")
         self.assertEqual(calls, [])
+
+
+class TestDefaultWorkspace(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self._tmp.name)
+        (self.state / "config.json").write_text(
+            json.dumps({"schemaVersion": 1, "defaultWorkspace": "/tmp/ws"}), encoding="utf-8"
+        )
+        self.client = gd.GeminiDesktopClient(state_dir=self.state)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_explicit_workspace_wins(self) -> None:
+        self.assertEqual(self.client.resolve_workspace("/x", False), ("/x", True))
+
+    def test_default_workspace_used_when_omitted(self) -> None:
+        self.assertEqual(self.client.resolve_workspace(None, False), ("/tmp/ws", False))
+
+    def test_no_workspace_opts_out(self) -> None:
+        self.assertEqual(self.client.resolve_workspace(None, True), (None, False))
 
 
 if __name__ == "__main__":

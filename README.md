@@ -144,6 +144,18 @@ gemini-desktop model --clear-default      # 取消约束
 设置之后每次 `ask` 会在派发前自动把 Gemini 对齐到该模型。切换走「编辑 → 下一个/上一个模型」
 菜单，需要一次性授权「自动化」；找不到目标模型会切回原模型并报 `model_not_found`。
 
+## 默认工作区
+
+在 `config.json` 里写 `defaultWorkspace`，`ask` / `new` 就会默认挂载这个目录：
+
+```json
+{"schemaVersion": 1, "defaultWorkspace": "/Users/you/agentwork"}
+```
+
+挂载后 Gemini 可以读该目录（含子目录），也能在里面创建文件。纯问答不需要文件时加
+`--no-workspace`；`--workspace /abs/dir` 可以临时换一个目录，前提是它已经出现在
+Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
+
 ## 性能
 
 在一台有 776 个历史对话的账号上实测：

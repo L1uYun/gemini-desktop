@@ -556,15 +556,16 @@ class GeminiDesktopClient:
     def config(self) -> dict[str, Any]:
         path = self.state_dir / "config.json"
         if not path.exists():
-            return {"schemaVersion": 1, "defaultModel": None}
+            return {"schemaVersion": 1, "defaultModel": None, "defaultWorkspace": None}
         try:
             data = decode_strict_json(read_regular_bytes(path, 65536))
         except (GeminiCLIError, OSError):
-            return {"schemaVersion": 1, "defaultModel": None}
+            return {"schemaVersion": 1, "defaultModel": None, "defaultWorkspace": None}
         if not isinstance(data, dict):
-            return {"schemaVersion": 1, "defaultModel": None}
+            return {"schemaVersion": 1, "defaultModel": None, "defaultWorkspace": None}
         data.setdefault("schemaVersion", 1)
         data.setdefault("defaultModel", None)
+        data.setdefault("defaultWorkspace", None)
         return data
 
     def save_config(self, cfg: dict[str, Any]) -> None:
@@ -709,6 +710,21 @@ class GeminiDesktopClient:
                     pass
             raise
         return {"ok": True, "changed": True, "from": current, "model": name, "steps": steps}
+
+    def resolve_workspace(self, explicit: str | None, no_workspace: bool = False) -> tuple[str | None, bool]:
+        """Return (path, explicit). Without --workspace, fall back to config's defaultWorkspace.
+
+        The default is what lets every dispatch reach the work tree; --no-workspace opts out
+        for pure Q&A where attaching a folder only adds a UI step.
+        """
+        if explicit:
+            return explicit, True
+        if no_workspace:
+            return None, False
+        default = self.config().get("defaultWorkspace")
+        if isinstance(default, str) and default.strip():
+            return default.strip(), False
+        return None, False
 
     def apply_default_model(self) -> dict[str, Any] | None:
         default_model = self.config().get("defaultModel")
@@ -1056,6 +1072,7 @@ class GeminiDesktopClient:
         raw_mode: bool = False,
         create_if_missing: bool = False,
         workspace: str | None = None,
+        workspace_required: bool = False,
         rename_on_create: bool = False,
         wait_for_reply_on_create: bool = True,
         fail_if_busy: bool = False,
@@ -1088,6 +1105,12 @@ class GeminiDesktopClient:
             raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
 
         self.apply_default_model()
+        ws_path_eff: str | None = None
+        if workspace:
+            p = Path(workspace).expanduser().resolve()
+            if not p.is_dir():
+                raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
+            ws_path_eff = str(p)
         drv, pid = self.require_ready_gui()
 
         # Check existence if create_if_missing requested.
@@ -1110,15 +1133,9 @@ class GeminiDesktopClient:
                     # Submit the real message as the first turn instead of seeding the chat with
                     # its requested title: the seed makes Gemini answer a throwaway prompt, and
                     # waiting for that reply cost ~35s per create.
-                    ws_path: str | None = None
-                    if workspace:
-                        p = Path(workspace).expanduser().resolve()
-                        if not p.is_dir():
-                            raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
-                        ws_path = str(p)
                     with self.ui_guard(drv, pid):
                         ok_prep, prep_reason = drv.prepare_new_task_conversation(
-                            pid, workspace_path=ws_path
+                            pid, workspace_path=ws_path_eff
                         )
                     if not ok_prep:
                         if prep_reason in ("app_hidden", "app_not_full_view"):
@@ -1134,7 +1151,7 @@ class GeminiDesktopClient:
                 else:
                     created = self.create_chat(
                         chat_title,
-                        workspace=workspace,
+                        workspace=ws_path_eff,
                         rename=True,
                         wait_for_reply=wait_for_reply_on_create,
                     )
@@ -1193,6 +1210,13 @@ class GeminiDesktopClient:
                             exit_code=EXIT_BUSY,
                         )
                 else:
+                    if ws_path_eff and not fresh_chat and not drv.is_hidden(pid):
+                        ok_ws, ws_reason = drv.attach_workspace_folder(pid, ws_path_eff)
+                        if not ok_ws:
+                            msg = f"Workspace '{ws_path_eff}' not attached: {ws_reason}"
+                            if workspace_required:
+                                raise GeminiCLIError("workspace_attach_failed", msg)
+                            print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
                     outbox_path = self.outbox_file(tid)
                     prompt_to_send = (
                         message
@@ -1367,14 +1391,21 @@ class GeminiDesktopClient:
         # Wait grace period after becoming idle (allows outbox write or streaming settle).
         # Skip the extra grace delay in AX-only mode when the sidebar already reports "ready".
         effective_grace = 0.0 if (reply_mode == "ax" and badge == "ready") else grace_seconds
-        idle_since = state.get("idle_since")
-        if idle_since is None:
-            state["idle_since"] = now_mono
-            if effective_grace > 0:
-                return record
-            idle_since = now_mono
-        if (now_mono - float(idle_since)) < effective_grace:
+        # The grace clock must survive across one-shot `poll` invocations: each call is a new
+        # process, so an in-memory timer restarts at every check and a plain `poll` never
+        # settles. Persist the idle start on the record instead.
+        idle_wall = record.get("idleSince")
+        if effective_grace > 0 and not idle_wall:
+            _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
             return record
+        if idle_wall and effective_grace > 0:
+            try:
+                since = datetime.fromisoformat(str(idle_wall).replace("Z", "+00:00"))
+                elapsed = (datetime.now(timezone.utc) - since).total_seconds()
+            except ValueError:
+                elapsed = 0.0
+            if elapsed < effective_grace:
+                return record
 
         # Re-check outbox right before touching UI
         if not raw_mode:
@@ -1487,8 +1518,19 @@ class GeminiDesktopClient:
             state["last_poll_len"] = None
             state["last_poll_text"] = None
             state["saw_activity"] = True
-            if record.get("status") != "in_flight" or record.get("lastLookupError"):
-                _persist({"status": "in_flight", "lastLookupError": None, "updatedAt": now_iso()})
+            if (
+                record.get("status") != "in_flight"
+                or record.get("lastLookupError")
+                or record.get("idleSince")
+            ):
+                _persist(
+                    {
+                        "status": "in_flight",
+                        "idleSince": None,
+                        "lastLookupError": None,
+                        "updatedAt": now_iso(),
+                    }
+                )
             return record
 
         has_sentinel, reply_text = extract_gemini_reply(
@@ -1850,9 +1892,10 @@ def cmd_model(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
 
 
 def cmd_new(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    workspace, _ = client.resolve_workspace(args.workspace, args.no_workspace)
     res = client.create_chat(
         args.title,
-        workspace=args.workspace,
+        workspace=workspace,
         init_prompt=args.init_prompt,
         wait_sec=args.wait_sec,
         rename=args.rename,
@@ -1900,6 +1943,7 @@ def _read_message_arg(args: argparse.Namespace) -> str:
 
 def cmd_ask(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
     message = _read_message_arg(args)
+    workspace, ws_explicit = client.resolve_workspace(args.workspace, args.no_workspace)
     record = client.dispatch_task(
         args.chat,
         message,
@@ -1907,7 +1951,8 @@ def cmd_ask(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
         reply_mode=args.reply_mode,
         raw_mode=args.raw,
         create_if_missing=args.create,
-        workspace=args.workspace,
+        workspace=workspace,
+        workspace_required=ws_explicit,
         rename_on_create=args.rename,
         wait_for_reply_on_create=bool(args.wait),
         fail_if_busy=args.fail_if_busy,
@@ -2054,7 +2099,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_new = sub.add_parser("new", help="Create a new Task-mode conversation and optionally attach a workspace folder")
     p_new.add_argument("--title", required=True, help="Target conversation title")
-    p_new.add_argument("--workspace", help="Absolute path of a folder previously bookmarked in Gemini.app")
+    p_new.add_argument("--workspace", help="Absolute path of a folder previously bookmarked in Gemini.app (default: config defaultWorkspace)")
+    p_new.add_argument("--no-workspace", action="store_true", help="Do not attach any workspace folder")
     p_new.add_argument("--init-prompt", help="Custom initialization prompt")
     p_new.add_argument("--wait-sec", type=float, default=35.0, help="Seconds to wait for the auto title to settle")
     p_new.add_argument(
@@ -2078,7 +2124,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("-f", "--file", help="Read prompt text from file")
     p_ask.add_argument("--stdin", action="store_true", help="Read prompt text from stdin")
     p_ask.add_argument("--create", action="store_true", help="Create the Task conversation first if it does not exist")
-    p_ask.add_argument("--workspace", help="Workspace folder to attach when --create creates a new chat")
+    p_ask.add_argument("--workspace", help="Workspace folder to attach (default: config defaultWorkspace)")
+    p_ask.add_argument("--no-workspace", action="store_true", help="Do not attach any workspace folder")
     p_ask.add_argument(
         "--rename",
         action="store_true",

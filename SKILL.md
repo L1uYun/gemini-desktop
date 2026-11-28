@@ -46,7 +46,7 @@ gemini-desktop ask --chat "二脑审阅" -f /abs/path/to/prompt.md --out /abs/pa
 提示词编写规则：
 - **不要手写哨兵标记**：`ask` 会自动包裹拆分式哨兵（防止提示词气泡回显误触发完成）；只有明确不想带任何包装指令时才加 `--raw`。
 - 涉及本地文件时**一律传绝对路径**。
-- 需要 Gemini 读写仓库文件时（默认派单就带上）加 `--workspace /abs/dir`（`new --workspace` / `ask --create --workspace`）。该目录必须已出现在 Gemini 的「文件夹」菜单里，`gemini-desktop folders --json` 可核对；传已收藏的根目录（如 `~/agentwork`）即可，其子目录同样可访问。实测挂载后可读取文件、也可在目录内创建文件。目录不在收藏列表时会返回 `workspace_not_bookmarked_in_gemini`。
+- 需要 Gemini 读写仓库文件时（默认就会挂）用 `--workspace /abs/dir` 指定目录；不传时读 `config.json` 的 `defaultWorkspace`（本机已设为 `~/agentwork`），子目录同样可访问，可读也可写。目录必须已出现在 Gemini 的「文件夹」菜单里（`gemini-desktop folders --json` 可核对），否则返回 `workspace_not_bookmarked_in_gemini`。纯问答不想挂载时加 `--no-workspace`。
 
 ### 关于新建对话的标题（零激活策略）
 
