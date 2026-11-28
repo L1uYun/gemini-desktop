@@ -549,6 +549,10 @@ def extract_gemini_reply(
                 # text belongs to an older reply and must not leak into this one.
                 stop_after_line = True
         if s in _UI_NOISE_EXACT or s in gemini_ax.CHROME_TEXTS:
+            if stop_after_line:
+                # The sentinel line itself is UI noise (e.g. prefixed by "Copy"); the reply
+                # still ends here, so a stray tail after it must not leak in.
+                break
             continue
         cleaned_lines.append(line)
         if stop_after_line:
@@ -913,9 +917,11 @@ class GeminiDesktopClient:
         if not isinstance(default_model, str) or not default_model.strip():
             return None
         drv, pid = self.require_ready_gui()
+        if drv.is_hidden(pid):
+            # Dispatch refuses a hidden window and reports app_hidden; switching the global
+            # model first would leave a side effect for a command that cannot run.
+            return None
         if not drv.has_usable_main_window(pid):
-            if drv.is_hidden(pid):
-                return None
             with self.ui_lock():
                 with focus_guard(drv, pid):
                     ok_win, _ = drv.ensure_main_window_silent(pid)
@@ -1266,6 +1272,10 @@ class GeminiDesktopClient:
                     ok, reason = drv.open_conversation(pid, cand)
             if not ok:
                 last_reason = reason
+                if reason == "ambiguous_title":
+                    # Another alias may name a different chat; continuing would hide the
+                    # ambiguity and could silently open the wrong conversation.
+                    return False, "", reason
                 continue
             actual = drv.get_window_title(pid) or ""
             if self._title_matches(cand, actual, reason):
@@ -1865,7 +1875,10 @@ class GeminiDesktopClient:
                 since = datetime.fromisoformat(str(idle_wall).replace("Z", "+00:00"))
                 elapsed = (datetime.now(timezone.utc) - since).total_seconds()
             except ValueError:
-                elapsed = 0.0
+                # A corrupt timestamp parses as elapsed 0 on every poll; rewrite it so the
+                # grace window can actually elapse instead of holding the task forever.
+                _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
+                return record
             if elapsed < 0:
                 # A wall-clock jump backwards makes elapsed negative forever; restart the
                 # grace window instead of waiting for a timestamp in the future.
@@ -2107,6 +2120,9 @@ class GeminiDesktopClient:
             except ValueError:
                 stable_count = 1
                 elapsed_stable = 0.0
+                # Same repair as idleSince: without rewriting the corrupt value the task
+                # would restart the window at 0 forever and never complete.
+                _persist({"stableSince": now_iso(), "updatedAt": now_iso()})
             if elapsed_stable < 0:
                 stable_count = 1
                 elapsed_stable = 0.0

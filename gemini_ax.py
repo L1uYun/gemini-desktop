@@ -1276,9 +1276,15 @@ class MacOSAXBridge:
                     ]
                     chosen: int | None = None
                     expected_prefix = ""
-                    if len(exact) > 1 or len(ellipsis) > 1:
-                        # Two chats rendered as the same truncated label (or duplicate exact
-                        # names) cannot be told apart from the menu.
+                    target_truncated = target_title.endswith(("…", "..."))
+                    if target_truncated:
+                        # An exact item is also an ellipsis match of the same truncated text;
+                        # merge by element so "exact + another prefix row" stays ambiguous.
+                        candidates = {el for el, _ in exact} | {el for el, _ in ellipsis}
+                        if len(candidates) > 1:
+                            return "ambiguous"
+                    elif len(exact) > 1 or len(ellipsis) > 1:
+                        # Two chats rendered as the same label cannot be told apart.
                         return "ambiguous"
                     if exact:
                         chosen = exact[0][0]
@@ -1308,7 +1314,9 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(mb)
 
-    def _search_and_open_conversation(self, app_el: int, pid: int, win_el: int, target_title: str) -> bool:
+    def _search_and_open_conversation(self, app_el: int, pid: int, win_el: int, target_title: str) -> str:
+        """Return "search" when the overlay switched chats, "ambiguous" when the visible
+        results cannot identify one chat, and "" when the route did not apply."""
         def _find_search_field() -> int | None:
             wins_ref = self._copy_attr(app_el, "AXWindows")
             if wins_ref:
@@ -1342,7 +1350,7 @@ class MacOSAXBridge:
                 max_depth=10,
             )
             if search_btn is None:
-                return False
+                return ""
             try:
                 # The overlay opening is verified by polling for its field below; the AX
                 # return code for this toolbar button is not a reliable gate.
@@ -1358,7 +1366,7 @@ class MacOSAXBridge:
                 time.sleep(0.05)
 
         if field is None:
-            return False
+            return ""
 
         def _search_ui_present() -> bool:
             wins_ref = self._copy_attr(app_el, "AXWindows")
@@ -1413,13 +1421,21 @@ class MacOSAXBridge:
         try:
             # Never write AXFocused: it changes the window's key state and causes visible
             # flicker (see write_prompt_and_submit). Setting AXValue alone is enough.
-            cf_q = self._cfstr(target_title)
+            # A sidebar-truncated label is a rendering of a longer title. Typing the literal
+            # ellipsis would filter the overlay down to nothing (or to titles that really
+            # contain it); search by the visible stem instead.
+            search_query = target_title
+            if target_title.endswith(("…", "...")):
+                stem_query = target_title.rstrip("….").strip()
+                if len(stem_query) >= 10:
+                    search_query = stem_query
+            cf_q = self._cfstr(search_query)
             try:
                 set_rc = int(self.ax.AXUIElementSetAttributeValue(field, self._attr("AXValue"), cf_q))
             finally:
                 self.cf.CFRelease(cf_q)
             if set_rc != 0 or not self._get_str(field, "AXValue").strip():
-                return False
+                return ""
 
             match_deadline = time.monotonic() + 1.8
             while time.monotonic() < match_deadline:
@@ -1440,42 +1456,34 @@ class MacOSAXBridge:
                             return True
                     return False
 
-                hit = None
+                # The overlay lists every chat that matches, and a truncated prefix can
+                # match several. Walk the dedicated result rows only, and press one only
+                # when it is the sole result. The window array owns its borrowed elements,
+                # so the walk must finish before the array is released.
                 wins_ref = self._copy_attr(app_el, "AXWindows")
                 if wins_ref:
                     try:
                         if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
-                            for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                                # Bound the walk: an unbounded scan of the main window costs
-                                # ~20s per retry and turns this 1.8s budget into a minute.
-                                hit = self._find_element(w, _is_match, skip_outline=False, max_depth=14, max_nodes=900)
-                                if hit is not None:
-                                    break
+                            roots = [
+                                int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                                for i in range(int(self.cf.CFArrayGetCount(wins_ref)))
+                            ]
+                            roots.append(win_el)
+                            hit, ambiguous = self._unique_search_row(roots, target_title)
+                        else:
+                            hit, ambiguous = self._unique_search_row([win_el], target_title)
                     finally:
                         self.cf.CFRelease(wins_ref)
+                else:
+                    hit, ambiguous = self._unique_search_row([win_el], target_title)
+                if ambiguous:
+                    return "ambiguous"
                 if hit is None:
-                    hit = self._find_element(win_el, _is_match, skip_outline=False, max_depth=14, max_nodes=900)
-                if hit is None and target_title.endswith(("…", "...")):
-                    # The overlay lists every chat sharing the visible prefix; pressing the
-                    # first one would silently open the wrong chat. Walk the dedicated result
-                    # rows and accept only a unique match.
-                    wins_ref = self._copy_attr(app_el, "AXWindows")
-                    roots: list[int] = []
-                    if wins_ref:
-                        try:
-                            if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
-                                roots = [
-                                    int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                                    for i in range(int(self.cf.CFArrayGetCount(wins_ref)))
-                                ]
-                        finally:
-                            self.cf.CFRelease(wins_ref)
-                    roots.append(win_el)
-                    unique, ambiguous = self._unique_search_row(roots, target_title)
-                    if ambiguous:
-                        return False
-                    hit = unique
+                    # Builds without identifiable search-row elements still expose the title
+                    # as text; accept only normalized exact matches there, never prefixes.
+                    hit = self._find_element(
+                        win_el, _is_match, skip_outline=False, max_depth=14, max_nodes=900
+                    )
                 if hit is not None:
                     try:
                         expected = ""
@@ -1486,19 +1494,19 @@ class MacOSAXBridge:
                         if self._press_and_confirm_title(
                             pid, hit, target_title, expected_prefix=expected, timeout_s=0.8
                         ):
-                            return True
+                            return "search"
                     finally:
                         self.cf.CFRelease(hit)
                 time.sleep(0.08)
 
-            return False
+            return ""
         finally:
             if not _close_search():
                 print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
 
     def _unique_search_row(self, roots: list[int], target_title: str) -> tuple[int | None, bool]:
-        """Return (retained search row, ambiguous) for a truncated target.
+        """Return (retained search row, ambiguous) for a target title.
 
         Only elements whose AXIdentifier starts with ``gemini_search_row_`` count: generic
         title text would match several result rows and pressing one is not the row action.
@@ -1512,7 +1520,7 @@ class MacOSAXBridge:
                 el, "AXTitle"
             ).strip()
             desc = parse_sidebar_row_label(raw)["title"] if raw else ""
-            if desc and titles_ellipsis_match(desc, target_title):
+            if desc and (titles_equal(desc, target_title) or titles_ellipsis_match(desc, target_title)):
                 if not any(self.cf.CFEqual(el, other) for other in found):
                     self.cf.CFRetain(el)
                     found.append(el)
@@ -1689,7 +1697,12 @@ class MacOSAXBridge:
                             # Several rows carrying the same label are different chats Gemini
                             # rendered identically; pressing the first would silently address
                             # the wrong one, and later fallbacks could see only one of them.
-                            if len(exact_hits) > 1 or len(ellipsis_hits) > 1:
+                            target_truncated = target.endswith(("…", "..."))
+                            if (
+                                len(exact_hits) > 1
+                                or len(ellipsis_hits) > 1
+                                or (target_truncated and exact_hits and ellipsis_hits)
+                            ):
                                 return "ambiguous" if press else "match_found"
                             if not exact_hits and not ellipsis_hits:
                                 return ""
@@ -1765,7 +1778,10 @@ class MacOSAXBridge:
                         method = "menubar"
 
                 if deep and not method:
-                    if self._search_and_open_conversation(app_el, pid, win, target):
+                    search_result = self._search_and_open_conversation(app_el, pid, win, target)
+                    if search_result == "ambiguous":
+                        return False, "ambiguous_title"
+                    if search_result == "search":
                         method = "search"
             finally:
                 self.cf.CFRelease(win)
@@ -2363,7 +2379,11 @@ class MacOSAXBridge:
                                 if titles_ellipsis_match(parsed["title"], current_title)
                             ]
                             # A rename must never guess: one exact row, or exactly one
-                            # truncated match when no exact row exists.
+                            # truncated match when no exact row exists. For a truncated
+                            # target the exact row is also an ellipsis match, so any second
+                            # prefix row makes the choice ambiguous.
+                            if current_title.endswith(("…", "...")) and len(ellipsis) > 1:
+                                return None
                             chosen = exact[0] if len(exact) == 1 else None
                             if chosen is None and not exact and len(ellipsis) == 1:
                                 chosen = ellipsis[0]

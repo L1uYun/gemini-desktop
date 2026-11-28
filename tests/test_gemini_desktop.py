@@ -1430,9 +1430,9 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
             return "menubar"
         return ""
 
-    def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> bool:  # type: ignore[override]
+    def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> str:  # type: ignore[override]
         self.search_calls += 1
-        return False
+        return ""
 
 
 class TestR4OpenRoutes(unittest.TestCase):
@@ -2486,6 +2486,150 @@ class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
             if name == "AXDescription":
                 return desc
         return ""
+
+
+class _SearchAmbiguousStub(_OpenStub):
+    def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> str:  # type: ignore[override]
+        self.search_calls += 1
+        return "ambiguous"
+
+
+class TestR11Regressions(unittest.TestCase):
+    """Guards for the eleventh independent review: search overlay memory safety and
+    ambiguity propagation, alias ambiguity, hidden-app model side effects, sentinel tails,
+    and corrupt timestamps."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, **extra) -> dict:
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Reviewer",
+            "requestedChat": "Reviewer",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        rec.update(extra)
+        return rec
+
+    def test_ambiguous_alias_stops_before_later_candidates(self) -> None:
+        drv = FakeAXDriver()
+
+        def open_conv(pid: int, title: str, deep: bool = True) -> tuple[bool, str]:
+            if title == "AliasDup":
+                return False, "ambiguous_title"
+            drv.active_title = title
+            return True, "sidebar"
+
+        drv.open_conversation = open_conv  # type: ignore[assignment]
+        client = self._client(drv)
+        ok, _, reason = client._open_any_title(drv, 4242, ["AliasDup", "Requested"])
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+        self.assertEqual(drv.active_title, "Reviewer")
+
+    def test_exact_and_prefix_rows_for_a_truncated_target_are_ambiguous(self) -> None:
+        target = "Very Long Project Audit…"
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=[target, "Very Long Project Audit Round 2"],
+            after_title=target,
+        )
+        ok, reason = bridge.open_conversation(1, target, deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+        self.assertEqual(bridge.pressed_els, [])
+
+    def test_chats_menu_exact_and_prefix_rows_are_ambiguous(self) -> None:
+        target = "Same Title…"
+        bridge = _MenuMultiStub([target, "Same Title Extra"])
+        self.assertEqual(bridge._press_menubar_conversation(1, 2, target), "ambiguous")
+        self.assertFalse(bridge.pressed)
+
+    def test_search_ambiguity_is_propagated_not_reported_as_not_found(self) -> None:
+        bridge = _SearchAmbiguousStub(has_sidebar=False, menu_ok=False)
+        ok, reason = bridge.open_conversation(1, "Some Chat", deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+
+    def test_search_rows_with_identical_exact_titles_are_ambiguous(self) -> None:
+        stub = _SearchRowStub(
+            [
+                (1, "gemini_search_row_1", "Same Title"),
+                (2, "gemini_search_row_2", "Same Title"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], "Same Title")
+        self.assertIsNone(hit)
+        self.assertTrue(ambiguous)
+
+    def test_hidden_app_does_not_change_the_global_model(self) -> None:
+        gd.atomic_write_json(self.state_dir / "config.json", {"schemaVersion": 1, "defaultModel": "Neon"})
+        drv = FakeAXDriver()
+        drv.hidden = True
+        drv.model = "Hydrogen"
+        client = self._client(drv)
+        self.assertIsNone(client._align_default_model())
+        self.assertEqual(drv.model, "Hydrogen")
+
+    def test_done_sentinel_with_a_noise_prefix_still_ends_the_reply(self) -> None:
+        tid = "20261129-130000-r11sig"
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        has, reply = gd.extract_gemini_reply(
+            f"Real answer\nCopy {done}\nSTRAY_TAIL", tid
+        )
+        self.assertTrue(has)
+        self.assertEqual(reply, "Real answer")
+
+    def test_corrupt_idle_since_is_rewritten_instead_of_looping(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-130001-r11idl"
+        rec = self._record(tid, idleSince="NOT-A-TIMESTAMP")
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=5.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        saved = client.load_task(tid)
+        self.assertNotEqual(saved.get("idleSince"), "NOT-A-TIMESTAMP")
+        self.assertIsNotNone(
+            datetime.fromisoformat(str(saved["idleSince"]).replace("Z", "+00:00"))
+        )
+
+    def test_corrupt_stable_since_is_rewritten_instead_of_looping(self) -> None:
+        import hashlib
+
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-130002-r11stb"
+        rec = self._record(
+            tid,
+            stableSince="NOT-A-TIMESTAMP",
+            stableCount=5,
+            lastReplyHash=hashlib.sha256(b"Prior answer").hexdigest(),
+        )
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        saved = client.load_task(tid)
+        self.assertNotEqual(saved.get("stableSince"), "NOT-A-TIMESTAMP")
+        self.assertIsNotNone(
+            datetime.fromisoformat(str(saved["stableSince"]).replace("Z", "+00:00"))
+        )
 
 
 class TestR10Regressions(unittest.TestCase):
