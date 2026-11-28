@@ -1204,6 +1204,25 @@ class MacOSAXBridge:
             self.cf.CFRelease(app_el)
 
     def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:
+        target_stem = ""
+        if target_title.endswith(("…", "...")):
+            target_stem = normalize_title_text(target_title).rstrip("….").strip()
+            if len(target_stem) < 10:
+                target_stem = ""
+
+        def _menu_title_matches(el: int, role: str) -> bool:
+            if role != "AXMenuItem":
+                return False
+            title = self._get_str(el, "AXTitle").strip()
+            if titles_equal(title, target_title):
+                return True
+            if target_stem and title_starts_with(title, target_stem):
+                return True
+            if title.endswith(("…", "...")):
+                stem = normalize_title_text(title).rstrip("….").strip()
+                return len(stem) >= 10 and title_starts_with(target_title, stem)
+            return False
+
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
             return False
@@ -1219,7 +1238,7 @@ class MacOSAXBridge:
             try:
                 item = self._find_element(
                     chat_menu,
-                    lambda el, r: r == "AXMenuItem" and self._get_str(el, "AXTitle").strip() == target_title,
+                    _menu_title_matches,
                     skip_outline=False,
                     max_depth=4,
                 )
@@ -1228,7 +1247,9 @@ class MacOSAXBridge:
                 try:
                     # AXMenuItem presses can report a non-zero code while still switching;
                     # only an observed title change counts.
-                    return self._press_and_confirm_title(pid, item, target_title, timeout_s=0.8)
+                    return self._press_and_confirm_title(
+                        pid, item, target_title, expected_prefix=target_stem, timeout_s=0.8
+                    )
                 finally:
                     self.cf.CFRelease(item)
             finally:
@@ -1948,6 +1969,7 @@ class MacOSAXBridge:
 
         items: list[int] = []
         raw_items: list[int] = []
+        released: set[int] = set()
         try:
             self._walk(
                 menu_el,
@@ -1955,7 +1977,6 @@ class MacOSAXBridge:
                 skip_outline=False,
                 max_depth=8,
             )
-            released: set[int] = set()
             for item in raw_items:
                 if self._has_descendant_role(item, "AXMenuItem", max_depth=3):
                     self.cf.CFRelease(item)
@@ -2525,6 +2546,7 @@ class MacOSAXBridge:
         target_title: str,
         init_prompt: str,
         workspace_path: str | None = None,
+        workspace_required: bool = True,
         wait_s: float = 35.0,
         rename: bool = True,
         wait_for_reply: bool = True,
@@ -2537,7 +2559,11 @@ class MacOSAXBridge:
         tracks the last title change and only keeps waiting while the title is still fresh,
         so a reply that takes longer than title_settle costs nothing extra.
         """
-        ok_prep, prep_reason = self.prepare_new_task_conversation(pid, workspace_path=workspace_path)
+        ok_prep, prep_reason = self.prepare_new_task_conversation(
+            pid,
+            workspace_path=workspace_path,
+            workspace_required=workspace_required,
+        )
         if not ok_prep:
             return False, prep_reason, ""
 

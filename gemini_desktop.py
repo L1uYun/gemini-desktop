@@ -58,6 +58,10 @@ RAW_STABLE_SEC_NO_COPY = 10.0
 DEFAULT_MAX_MESSAGE_BYTES = 131072
 DEFAULT_MAX_MESSAGE_LINES = 2000
 DEFAULT_MAX_RECEIPT_BYTES = 262144
+# Task records embed baseline chunks, the sent message and the clipped reply, so they are
+# legitimately larger than an outbox receipt. Reading them with the receipt limit made a
+# successfully dispatched task unreadable as soon as the transcript was long (R5-1).
+TASK_RECORD_MAX_BYTES = 33_554_432
 
 EXIT_OK = 0
 EXIT_TIMEOUT = 1
@@ -188,23 +192,38 @@ def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
     no_symlink(path.parent)
     if path.is_symlink():
         raise GeminiCLIError("symlink_rejected", f"Refusing to overwrite symlink: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise GeminiCLIError("write_failed", f"Could not create {path.parent}: {exc}") from exc
     tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(tmp, flags, mode)
     try:
-        os.write(fd, payload)
-        os.fsync(fd)
-    except Exception:
-        os.close(fd)
+        fd = os.open(tmp, flags, mode)
+    except OSError as exc:
+        raise GeminiCLIError("write_failed", f"Could not create a temporary file next to {path}: {exc}") from exc
+    try:
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as exc:
         try:
             tmp.unlink()
         except OSError:
             pass
-        raise
-    os.close(fd)
-    os.replace(tmp, path)
-    fsync_dir(path.parent)
+        raise GeminiCLIError("write_failed", f"Could not write {path}: {exc}") from exc
+    try:
+        os.replace(tmp, path)
+        fsync_dir(path.parent)
+    except OSError as exc:
+        # A failed replace leaves the temp file behind; never leak it into the out dir.
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise GeminiCLIError("write_failed", f"Could not replace {path}: {exc}") from exc
 
 
 def atomic_write_json(path: Path, value: Any) -> None:
@@ -334,6 +353,24 @@ def build_framed_prompt(
         f"--- TASK ---\n"
         f"{message.rstrip()}\n"
     )
+
+
+def clip_baseline_chunks(chunks: Any, max_bytes: int = 524288) -> list[str]:
+    """Keep the recent baseline tail that extract_gemini_reply actually anchors on.
+
+    The full transcript is not needed: the extractor only looks at base[-1] and base[-8:].
+    Storing the whole poll text made task records exceed the read limit on long chats.
+    """
+    kept = [c for c in (chunks or []) if isinstance(c, str) and c.strip()][-8:]
+    total = 0
+    out: list[str] = []
+    for chunk in reversed(kept):
+        size = len(chunk.encode("utf-8"))
+        if out and total + size > max_bytes:
+            break
+        out.append(chunk)
+        total += size
+    return list(reversed(out))
 
 
 def clip_to_limits(text: str, max_bytes: int, max_lines: int) -> str:
@@ -575,6 +612,25 @@ class GeminiDesktopClient:
 
     def ui_lock(self) -> Any:
         return file_lock(self.state_dir / ".gemini_ui.lock")
+
+    @staticmethod
+    def _refuse_hidden_without_window(drv: Any, pid: int) -> None:
+        """Refuse commands that would restore a hidden app's closed window only to fail.
+
+        The restore flashes Gemini on screen; open_conversation would then return app_hidden.
+        Callers check this before ensure_main_window_silent.
+        """
+        try:
+            hidden = bool(drv.is_hidden(pid))
+            usable = bool(drv.has_usable_main_window(pid))
+        except (AttributeError, TypeError):
+            return
+        if hidden and not usable:
+            raise GeminiCLIError(
+                "app_hidden",
+                "Gemini 窗口当前隐藏且已关闭，后台模式不会把它唤到前台；"
+                "请先在菜单栏点一下 Gemini，让窗口出现后重试。",
+            )
 
     @contextmanager
     def ui_guard(self, drv: Any, pid: int) -> Iterator[None]:
@@ -870,7 +926,7 @@ class GeminiDesktopClient:
             current: dict[str, Any] = {}
             if path.exists():
                 try:
-                    loaded = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+                    loaded = decode_strict_json(read_regular_bytes(path, TASK_RECORD_MAX_BYTES))
                     if isinstance(loaded, dict) and loaded.get("taskId") == task_id:
                         current = loaded
                 except (GeminiCLIError, OSError):
@@ -893,7 +949,7 @@ class GeminiDesktopClient:
         if not path.exists():
             raise GeminiCLIError("task_not_found", f"Task not found: {task_id}")
         try:
-            data = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+            data = decode_strict_json(read_regular_bytes(path, TASK_RECORD_MAX_BYTES))
         except OSError as exc:
             # read_regular_bytes refuses symlinks with ELOOP; an uncaught OSError would
             # print a traceback and break the --json contract.
@@ -925,7 +981,7 @@ class GeminiDesktopClient:
             if path.name.startswith(".") or path.is_symlink():
                 continue
             try:
-                rec = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+                rec = decode_strict_json(read_regular_bytes(path, TASK_RECORD_MAX_BYTES))
                 if isinstance(rec, dict) and (status is None or rec.get("status") == status):
                     items.append(
                         {
@@ -956,7 +1012,7 @@ class GeminiDesktopClient:
             if path.name.startswith(".") or path.is_symlink():
                 continue
             try:
-                rec = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+                rec = decode_strict_json(read_regular_bytes(path, TASK_RECORD_MAX_BYTES))
             except Exception:
                 continue
             if not isinstance(rec, dict) or rec.get("status") != "in_flight":
@@ -1006,6 +1062,7 @@ class GeminiDesktopClient:
     def list_chats(self, include_menubar: bool = False, max_sidebar: int | None = None) -> dict[str, Any]:
         self.setup()
         drv, pid = self.require_ready_gui()
+        self._refuse_hidden_without_window(drv, pid)
         with self.ui_guard(drv, pid):
             ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
@@ -1018,6 +1075,7 @@ class GeminiDesktopClient:
     def list_folders(self) -> list[dict[str, Any]]:
         self.setup()
         drv, pid = self.require_ready_gui()
+        self._refuse_hidden_without_window(drv, pid)
         with self.ui_guard(drv, pid):
             ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
@@ -1031,6 +1089,7 @@ class GeminiDesktopClient:
         title: str,
         *,
         workspace: str | None = None,
+        workspace_required: bool = True,
         init_prompt: str | None = None,
         wait_sec: float = 35.0,
         rename: bool = False,
@@ -1057,6 +1116,7 @@ class GeminiDesktopClient:
                 target_title=clean_title,
                 init_prompt=prompt,
                 workspace_path=ws_path,
+                workspace_required=workspace_required,
                 wait_s=wait_sec,
                 rename=rename,
                 wait_for_reply=wait_for_reply,
@@ -1118,8 +1178,15 @@ class GeminiDesktopClient:
         if method == "sidebar_prefix" and norm_actual and norm_expected.startswith(norm_actual):
             return True
         if method == "sidebar_ellipsis":
-            stem = norm_actual.rstrip("….").strip()
-            return len(stem) >= 10 and norm_expected.startswith(stem)
+            # Either side may be the truncated one (the user pastes a chats label, or the
+            # window shows the full auto title). Require an actual ellipsis so that an
+            # unrelated shorter title is not accepted as a prefix collision.
+            for src, other in ((norm_actual, norm_expected), (norm_expected, norm_actual)):
+                if src.endswith(("…", "...")):
+                    stem = src.rstrip("….").strip()
+                    if len(stem) >= 10 and other.startswith(stem):
+                        return True
+            return False
         return False
 
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
@@ -1171,6 +1238,7 @@ class GeminiDesktopClient:
         self.setup()
         titles = self.resolve_chat_titles(chat_title)
         drv, pid = self.require_ready_gui()
+        self._refuse_hidden_without_window(drv, pid)
         with self.ui_guard(drv, pid):
             ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
@@ -1185,6 +1253,7 @@ class GeminiDesktopClient:
         titles = self.resolve_chat_titles(chat_title) if chat_title else []
         drv, pid = self.require_ready_gui()
         reason = ""
+        self._refuse_hidden_without_window(drv, pid)
         with self.ui_guard(drv, pid):
             ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
@@ -1233,15 +1302,25 @@ class GeminiDesktopClient:
         env["GEMINI_CHAT"] = str(result.get("chat") or "")
         env["GEMINI_STATUS"] = str(result.get("status") or "")
         env["GEMINI_CHANNEL"] = str(result.get("channel") or "")
-        proc = subprocess.run(
-            ["/bin/sh", "-c", cmd],
-            input=str(result.get("reply") or ""),
-            text=True,
-            encoding="utf-8",
-            capture_output=True,
-            timeout=60,
-            env=env,
-        )
+        try:
+            proc = subprocess.run(
+                ["/bin/sh", "-c", cmd],
+                input=str(result.get("reply") or ""),
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+                timeout=60,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "command": cmd,
+                "exitCode": 124,
+                "stdout": "",
+                "stderr": "on-done command timed out after 60s",
+            }
+        except OSError as exc:
+            return {"command": cmd, "exitCode": 125, "stdout": "", "stderr": str(exc)}
         return {
             "command": cmd,
             "exitCode": proc.returncode,
@@ -1314,12 +1393,7 @@ class GeminiDesktopClient:
             deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
             while True:
                 drv, pid = self.require_ready_gui()
-                if drv.is_hidden(pid) and not drv.has_usable_main_window(pid):
-                    raise GeminiCLIError(
-                        "app_hidden",
-                        "Gemini 窗口当前隐藏且已关闭，后台模式不会把它唤到前台；"
-                        "请先在菜单栏点一下 Gemini，让窗口出现后重试。",
-                    )
+                self._refuse_hidden_without_window(drv, pid)
                 with self.ui_guard(drv, pid):
                     ok_win, _ = drv.ensure_main_window_silent(pid)
                     if not ok_win:
@@ -1438,7 +1512,15 @@ class GeminiDesktopClient:
                                     exit_code=EXIT_BUSY,
                                 )
                         else:
-                            if ws_path_eff and not fresh_chat and not drv.is_hidden(pid):
+                            if ws_path_eff and not fresh_chat and drv.is_hidden(pid):
+                                msg = (
+                                    "Gemini 处于隐藏状态，无法附加工作区；"
+                                    "请先让 Gemini 窗口出现再重试"
+                                )
+                                if workspace_required:
+                                    raise GeminiCLIError("workspace_attach_failed", msg)
+                                print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
+                            elif ws_path_eff and not fresh_chat:
                                 ok_ws, ws_reason = drv.attach_workspace_folder(pid, ws_path_eff)
                                 if not ok_ws:
                                     msg = f"Workspace '{ws_path_eff}' not attached: {ws_reason}"
@@ -1478,6 +1560,7 @@ class GeminiDesktopClient:
                     created = self.create_chat(
                         chat_title,
                         workspace=ws_path_eff,
+                        workspace_required=workspace_required,
                         rename=True,
                         wait_for_reply=wait_for_reply_on_create,
                     )
@@ -1499,7 +1582,7 @@ class GeminiDesktopClient:
                 "outboxPath": str(self.outbox_file(tid)),
                 "submitDetail": sub_reason,
                 "baselineTextLen": len(str(poll.get("text") or "")),
-                "baselineChunks": poll.get("chunks") or [],
+                "baselineChunks": clip_baseline_chunks(poll.get("chunks")),
                 "createdAt": now_ts,
                 "updatedAt": now_ts,
                 "completedAt": None,
@@ -1722,8 +1805,14 @@ class GeminiDesktopClient:
         open_reason = "conversation_not_found"
         probe: dict[str, Any] | None = None
         poll: dict[str, Any] = {}
+        win_failure = "no_main_window"
         with self.ui_guard(drv, pid):
-            ok_win, _ = drv.ensure_main_window_silent(pid)
+            try:
+                self._refuse_hidden_without_window(drv, pid)
+                ok_win, _ = drv.ensure_main_window_silent(pid)
+            except GeminiCLIError as exc:
+                win_failure = exc.code
+                ok_win = False
             if ok_win:
                 # For freshly dispatched tasks whose recorded auto-title has already vanished
                 # from the top of the sidebar (Gemini rewrote it), probe the newest unpinned
@@ -1767,7 +1856,7 @@ class GeminiDesktopClient:
                     poll = probe if probe is not None else drv.poll_conversation(pid)
 
         if not ok_win:
-            return _record_lookup_failure("no_main_window")
+            return _record_lookup_failure(win_failure)
         if not ok_open:
             return _record_lookup_failure(open_reason or "conversation_not_found")
 
@@ -2246,9 +2335,17 @@ def cmd_folders(client: GeminiDesktopClient, as_json: bool) -> int:
 
 def cmd_model(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
     client.setup()
+    if args.set_default and not args.name and not args.clear_default:
+        raise GeminiCLIError("model_name_required", "model --set-default requires a model name.")
     if args.clear_default:
         client.update_config({"defaultModel": None})
-        res: dict[str, Any] = {"ok": True, "defaultModel": None, "model": client.current_model()}
+        res: dict[str, Any] = {"ok": True, "defaultModel": None, "model": None}
+        try:
+            res["model"] = client.current_model()
+        except GeminiCLIError as exc:
+            # Clearing the persisted default is a config operation. A locked screen or a
+            # missing window must not turn a successful write into exit 2.
+            res["modelError"] = exc.code
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -2281,10 +2378,11 @@ def cmd_model(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
 
 
 def cmd_new(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
-    workspace, _ = client.resolve_workspace(args.workspace, args.no_workspace)
+    workspace, ws_explicit = client.resolve_workspace(args.workspace, args.no_workspace)
     res = client.create_chat(
         args.title,
         workspace=workspace,
+        workspace_required=ws_explicit,
         init_prompt=args.init_prompt,
         wait_sec=args.wait_sec,
         rename=args.rename,

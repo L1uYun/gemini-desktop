@@ -151,6 +151,7 @@ class FakeAXDriver:
         target_title: str,
         init_prompt: str,
         workspace_path: str | None = None,
+        workspace_required: bool = True,
         wait_s: float = 35.0,
         rename: bool = True,
         wait_for_reply: bool = True,
@@ -1635,3 +1636,176 @@ class TestR4CreateDedupe(unittest.TestCase):
             self.assertFalse(getattr(drv, "prepared", []), "an ellipsized existing chat must not be recreated")
             self.assertTrue(drv.submitted)
             self.assertEqual(record["chat"], truncated)
+
+
+class _HiddenClosedDriver(FakeAXDriver):
+    def is_hidden(self, pid: int) -> bool:
+        return True
+
+    def has_usable_main_window(self, pid: int) -> bool:
+        return False
+
+    def ensure_main_window_silent(self, pid: int) -> tuple[bool, bool]:
+        raise AssertionError("a hidden app without a window must not be restored")
+
+
+class _HiddenOpenDriver(FakeAXDriver):
+    def is_hidden(self, pid: int) -> bool:
+        return True
+
+    def has_usable_main_window(self, pid: int) -> bool:
+        return True
+
+
+class _MenuStub(gd.gemini_ax.MacOSAXBridge):
+    """Chats-menu double for truncated-title lookup."""
+
+    def __init__(self, full_title: str) -> None:
+        self.full_title = full_title
+        self.pressed = False
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def _copy_attr(self, el, name):  # type: ignore[override]
+        return 5 if name == "AXMenuBar" else 0
+
+    def _find_element(self, root, pred, **kwargs):  # type: ignore[override]
+        if root == 5:
+            return 6
+        if root == 6:
+            return 7
+        return None
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        return self.full_title if (el == 7 and name == "AXTitle") else ""
+
+    def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
+        self.pressed = True
+        return -25204
+
+    def get_window_title(self, pid: int):  # type: ignore[override]
+        return self.full_title if self.pressed else "Other chat"
+
+
+class TestR5Regressions(unittest.TestCase):
+    """Guards for the fifth independent review: record size, ellipsis matching, hidden window."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_task_record_larger_than_receipt_limit_is_readable(self) -> None:
+        client = self._client()
+        client.setup()
+        tid = "20260101-000000-aaaaaa"
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Long chat",
+            "status": "in_flight",
+            "baselineChunks": ["x" * 300_000],
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        loaded = client.load_task(tid)
+        self.assertEqual(len(loaded["baselineChunks"][0]), 300_000)
+
+    def test_baseline_clipping_keeps_only_the_tail(self) -> None:
+        chunks = ["a" * 400_000, "tail", *["c" * 10 for _ in range(10)]]
+        clipped = gd.clip_baseline_chunks(chunks, max_bytes=1000)
+        self.assertLessEqual(len(clipped), 8)
+        self.assertEqual(clipped[-1], chunks[-1])
+        self.assertNotIn("a" * 400_000, clipped)
+
+    def test_ellipsis_matching_works_both_ways_but_needs_an_ellipsis(self) -> None:
+        m = gd.GeminiDesktopClient._title_matches
+        self.assertTrue(m("A very long conversation title", "A very long…", "sidebar_ellipsis"))
+        self.assertTrue(m("A very long…", "A very long conversation title", "sidebar_ellipsis"))
+        self.assertFalse(m("Project Alpha v2", "Project Alpha", "sidebar_ellipsis"))
+
+    def test_open_chat_refuses_hidden_windowless_app_without_restoring(self) -> None:
+        client = self._client(_HiddenClosedDriver())
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.open_chat("Reviewer")
+        self.assertEqual(ctx.exception.code, "app_hidden")
+
+    def test_poll_records_app_hidden_without_restoring_the_window(self) -> None:
+        client = self._client(_HiddenClosedDriver())
+        client.setup()
+        rec = {
+            "schemaVersion": 1,
+            "taskId": "20260101-000000-bbbbbb",
+            "chat": "Reviewer",
+            "requestedChat": "Reviewer",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("lastLookupError"), "app_hidden")
+
+    def test_explicit_workspace_on_hidden_app_fails_instead_of_sending_without_it(self) -> None:
+        ws = Path(self.tmp.name) / "ws"
+        ws.mkdir()
+        drv = _HiddenOpenDriver()
+        drv.active_title = "Reviewer"
+        client = self._client(drv)
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.dispatch_task(
+                "Reviewer",
+                "hello",
+                workspace=str(ws),
+                workspace_required=True,
+            )
+        self.assertEqual(ctx.exception.code, "workspace_attach_failed")
+        self.assertEqual(drv.submitted, [])
+
+    def test_atomic_write_failure_is_a_cli_error(self) -> None:
+        blocker = Path(self.tmp.name) / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            gd.atomic_write_bytes(blocker / "out.txt", b"payload")
+        self.assertEqual(ctx.exception.code, "write_failed")
+
+    def test_on_done_timeout_is_reported_not_raised(self) -> None:
+        client = self._client()
+        with patch.object(
+            gd.subprocess, "run", side_effect=gd.subprocess.TimeoutExpired("cmd", 60)
+        ):
+            res = client._run_on_done("sleep 61", {"taskId": "t"})
+        self.assertEqual(res["exitCode"], 124)
+
+    def test_clear_default_survives_unavailable_gui(self) -> None:
+        client = self._client()
+        client.update_config({"defaultModel": "Neon"})
+        out = io.StringIO()
+        args = type(
+            "Args", (), {"clear_default": True, "set_default": False, "name": None,
+                         "direction": "next", "json": True}
+        )()
+        with patch.object(client, "current_model", side_effect=gd.GeminiCLIError("screen_locked", "locked")),                 patch("sys.stdout", out):
+            code = gd.cmd_model(client, args)
+        self.assertEqual(code, 0)
+        self.assertIsNone(client.config().get("defaultModel"))
+        self.assertIn("screen_locked", out.getvalue())
+
+    def test_set_default_without_a_name_is_rejected(self) -> None:
+        client = self._client()
+        args = type(
+            "Args", (), {"clear_default": False, "set_default": True, "name": None,
+                         "direction": "next", "json": True}
+        )()
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            gd.cmd_model(client, args)
+        self.assertEqual(ctx.exception.code, "model_name_required")
+
+    def test_chats_menu_accepts_a_truncated_target(self) -> None:
+        full = "A very long conversation title that continues"
+        bridge = _MenuStub(full)
+        self.assertTrue(bridge._press_menubar_conversation(1, 2, "A very long conversation title…"))
