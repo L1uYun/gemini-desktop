@@ -2240,10 +2240,12 @@ class MacOSAXBridge:
 
             try:
                 truncated = self._walk(win, _visit, skip_outline=True, prune_roles=pruned)
-                if truncated:
+                if truncated and not busy and not confirmation_card:
                     # Long conversations spend the whole node budget on history before the
                     # newest reply is reached. Retry once with a larger budget instead of
-                    # returning a silently truncated transcript.
+                    # returning a silently truncated transcript. When the first pass already
+                    # found a stop button or a confirmation card, the tail is irrelevant and
+                    # the rescan would only hold the UI lock longer.
                     busy = False
                     has_copy = False
                     confirmation_card = None
