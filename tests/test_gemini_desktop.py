@@ -2377,7 +2377,7 @@ class TestR8Regressions(unittest.TestCase):
     def test_initialize_confirmation_card_returns_exit_3(self) -> None:
         drv = FakeAXDriver()
         drv.create_task_conversation = lambda *a, **kw: (
-            False, "Clarifying questions", "init_requires_confirmation"
+            False, "init_requires_confirmation", "Clarifying questions"
         )
         client = self._client(drv)
         with self.assertRaises(gd.GeminiCLIError) as ctx:
@@ -2392,3 +2392,55 @@ class TestR8Regressions(unittest.TestCase):
             with self.assertRaises(gd.GeminiCLIError) as ctx:
                 client.dispatch_task("Reviewer", "hi", workspace="/no/such/dir/xyz")
         self.assertEqual(ctx.exception.code, "workspace_not_found")
+
+
+class TestR9Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_identical_truncated_labels_are_treated_as_ambiguous(self) -> None:
+        label = "Very Long Project Title…"
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=[label, label],
+            menu_ok=False,
+        )
+        ok, reason = bridge.open_conversation(1, label, deep=True)
+        self.assertFalse(ok)
+        self.assertFalse(bridge.pressed)
+
+    def test_already_open_identical_truncated_labels_are_ambiguous(self) -> None:
+        label = "Very Long Project Title…"
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=[label, label],
+            initial_title="Very Long Project Title Alpha",
+        )
+        ok, reason = bridge.open_conversation(1, label, deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+
+    def test_chats_falls_back_to_the_chats_menu_without_a_sidebar(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = []
+        drv.menubar_titles = ["Recent One", "Recent Two"]
+        client = self._client(drv)
+        info = client.list_chats(include_menubar=False)
+        self.assertEqual([c["title"] for c in info["conversations"]], drv.menubar_titles)
+        self.assertTrue(info.get("menubarFallback"))
+
+    def test_init_confirmation_uses_the_real_bridge_tuple_order(self) -> None:
+        drv = FakeAXDriver()
+        drv.create_task_conversation = lambda *a, **kw: (
+            False, "init_requires_confirmation", "Clarifying questions"
+        )
+        client = self._client(drv)
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.create_chat("New Chat", rename=False, wait_for_reply=False)
+        self.assertEqual(ctx.exception.exit_code, gd.EXIT_NEEDS_ATTENTION)
+        self.assertEqual(ctx.exception.code, "needs_attention")

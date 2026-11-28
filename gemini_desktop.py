@@ -1109,9 +1109,23 @@ class GeminiDesktopClient:
             if not ok_win:
                 raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
             try:
-                return drv.list_conversations(pid, include_menubar=include_menubar, max_sidebar=max_sidebar)
+                info = drv.list_conversations(
+                    pid, include_menubar=include_menubar, max_sidebar=max_sidebar
+                )
             except TypeError:
                 return drv.list_conversations(pid)
+            if not include_menubar and not info.get("conversations"):
+                # Task mode hides the sidebar outright; the Chats menu is the only listing.
+                try:
+                    mb = drv.list_conversations(pid, include_menubar=True, max_sidebar=0)
+                except TypeError:
+                    return info
+                fallback = [
+                    c for c in mb.get("conversations", []) if isinstance(c, dict)
+                ]
+                if fallback:
+                    info = {**info, "conversations": fallback, "menubarFallback": True}
+            return info
 
     def list_folders(self) -> list[dict[str, Any]]:
         self.setup()
@@ -1164,10 +1178,10 @@ class GeminiDesktopClient:
                 title_settle=TITLE_REWRITE_SETTLE_SEC,
             )
         if not ok:
-            if detail == "init_requires_confirmation":
+            if final_title == "init_requires_confirmation":
                 raise GeminiCLIError(
                     "needs_attention",
-                    f"New chat is waiting on a manual confirmation card ({final_title}).",
+                    "New chat is waiting on a manual confirmation card in Gemini.app.",
                     exit_code=EXIT_NEEDS_ATTENTION,
                 )
             raise GeminiCLIError(final_title or "create_chat_failed", f"Failed to create chat: {final_title} ({detail})")

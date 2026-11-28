@@ -1097,6 +1097,8 @@ class MacOSAXBridge:
                 return []
             cnt = int(self.cf.CFArrayGetCount(rows_ref))
             for i in range(max(0, start_row), cnt):
+                if max_items is not None and len(results) >= max_items:
+                    break
                 row = int(self.cf.CFArrayGetValueAtIndex(rows_ref, i))
                 if not seen_filter and i < 20:
                     has_filter = self._find_element(
@@ -1131,8 +1133,6 @@ class MacOSAXBridge:
                         self.cf.CFRelease(btn)
                         continue
                     seen_filter = True
-                if max_items is not None and len(results) >= max_items:
-                    break
                 results.append((btn, parsed))
             handed_off = True
             return results
@@ -1243,30 +1243,36 @@ class MacOSAXBridge:
 
                 def _collect(el: int, role: str) -> bool:
                     if role == "AXMenuItem":
+                        # _walk releases the borrowed AXChildren array before returning; hold
+                        # our own reference until the chosen item has been pressed.
+                        self.cf.CFRetain(el)
                         items.append((el, self._get_str(el, "AXTitle").strip()))
                     return False
 
-                self._walk(chat_menu, _collect, skip_outline=False, max_depth=4)
-                exact = [(el, title) for el, title in items if titles_equal(title, target_title)]
-                ellipsis = [
-                    (el, title) for el, title in items if titles_ellipsis_match(title, target_title)
-                ]
-                chosen: int | None = None
-                expected_prefix = ""
-                if exact:
-                    chosen = exact[0][0]
-                elif len(ellipsis) == 1:
-                    chosen = ellipsis[0][0]
-                    for cand in (ellipsis[0][1], target_title):
-                        if cand.endswith(("…", "...")):
-                            stem = normalize_title_text(cand).rstrip("….").strip()
-                            if len(stem) >= 10:
-                                expected_prefix = stem
-                                break
-                if chosen is None:
-                    return False
-                self.cf.CFRetain(chosen)
                 try:
+                    self._walk(chat_menu, _collect, skip_outline=False, max_depth=4)
+                    exact = [
+                        (el, title) for el, title in items if titles_equal(title, target_title)
+                    ]
+                    ellipsis = [
+                        (el, title)
+                        for el, title in items
+                        if titles_ellipsis_match(title, target_title)
+                    ]
+                    chosen: int | None = None
+                    expected_prefix = ""
+                    if exact:
+                        chosen = exact[0][0]
+                    elif len(ellipsis) == 1:
+                        chosen = ellipsis[0][0]
+                        for cand in (ellipsis[0][1], target_title):
+                            if cand.endswith(("…", "...")):
+                                stem = normalize_title_text(cand).rstrip("….").strip()
+                                if len(stem) >= 10:
+                                    expected_prefix = stem
+                                    break
+                    if chosen is None:
+                        return False
                     # AXMenuItem presses can report a non-zero code while still switching;
                     # only an observed title change counts. Truncated labels are ambiguous
                     # unless exactly one menu item matches, same as the sidebar.
@@ -1278,7 +1284,8 @@ class MacOSAXBridge:
                         timeout_s=0.8,
                     )
                 finally:
-                    self.cf.CFRelease(chosen)
+                    for el, _ in items:
+                        self.cf.CFRelease(el)
             finally:
                 self.cf.CFRelease(chat_menu)
         finally:
@@ -1460,12 +1467,12 @@ class MacOSAXBridge:
                 try:
                     rows = self._iter_sidebar_buttons(outline, max_items=80)
                     try:
-                        stems = {
-                            normalize_title_text(parsed["title"])
+                        matches = [
+                            parsed["title"]
                             for _, parsed in rows
                             if titles_ellipsis_match(parsed["title"], target)
-                        }
-                        return len(stems) > 1
+                        ]
+                        return len(matches) > 1
                     finally:
                         for btn, _ in rows:
                             self.cf.CFRelease(btn)
@@ -1537,16 +1544,18 @@ class MacOSAXBridge:
         cur = self.get_window_title(pid)
         if titles_equal(cur or "", target):
             return True, "already_open"
+
+        # Switching conversations presses UI; a hidden or minimised window would be
+        # restored and brought forward. Refuse instead of flashing the app. This must run
+        # before the ambiguity scan, which may open a collapsed sidebar.
+        ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
+        if not ok_safe:
+            return False, safe_reason
+
         if cur and titles_ellipsis_match(cur, target):
             if self._ellipsis_title_ambiguous(pid, target):
                 return False, "ambiguous_title"
             return True, "already_open_ellipsis"
-
-        # Switching conversations presses UI; a hidden or minimised window would be
-        # restored and brought forward. Refuse instead of flashing the app.
-        ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
-        if not ok_safe:
-            return False, safe_reason
 
         app_el = self._app_el(pid)
         method = ""
@@ -1595,6 +1604,12 @@ class MacOSAXBridge:
                                     exact_hits.append((btn, row_title))
                                 elif titles_ellipsis_match(row_title, target):
                                     ellipsis_hits.append((btn, row_title))
+
+                            # Several rows carrying the same truncated label are different
+                            # chats Gemini rendered identically; pressing the first would
+                            # silently address the wrong one.
+                            if len(exact_hits) > 1 and exact_hits[0][1].endswith(("…", "...")):
+                                return ""
 
                             # Exact labels always win, and a failed press must not abort the
                             # scan before later exact hits: an ellipsized row that merely
@@ -2230,19 +2245,28 @@ class MacOSAXBridge:
                     def _scan(max_items: int | None) -> int | None:
                         btns = self._iter_sidebar_buttons(outline, max_items=max_items)
                         try:
-                            for btn, parsed in btns:
-                                row_title = parsed["title"]
-                                if (
-                                    row_title == current_title
-                                    or titles_equal(row_title, current_title)
-                                    or titles_ellipsis_match(row_title, current_title)
-                                ):
-                                    self.cf.CFRetain(btn)
-                                    return btn
+                            exact = [
+                                btn
+                                for btn, parsed in btns
+                                if parsed["title"] == current_title
+                                or titles_equal(parsed["title"], current_title)
+                            ]
+                            ellipsis = [
+                                btn
+                                for btn, parsed in btns
+                                if titles_ellipsis_match(parsed["title"], current_title)
+                            ]
+                            # A rename must never guess: one exact row, or exactly one
+                            # truncated match when no exact row exists.
+                            chosen = exact[0] if len(exact) == 1 else None
+                            if chosen is None and not exact and len(ellipsis) == 1:
+                                chosen = ellipsis[0]
+                            if chosen is not None:
+                                self.cf.CFRetain(chosen)
+                            return chosen
                         finally:
                             for btn, _ in btns:
                                 self.cf.CFRelease(btn)
-                        return None
 
                     # Renaming almost always targets a recent chat; only fall back to the full
                     # 700+ row walk when the top of the sidebar does not contain it.
