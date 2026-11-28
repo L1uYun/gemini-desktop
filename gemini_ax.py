@@ -216,6 +216,11 @@ def _ns_objc() -> dict[str, Any]:
         )(("objc_msgSend", objc))
         _NS_CACHE["send_bool3"] = ctypes.CFUNCTYPE(
             ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool
+        )
+        # activateWithOptions: takes NSUInteger; a c_bool argument would coerce 3 to 1 and
+        # silently drop NSApplicationActivateIgnoringOtherApps.
+        _NS_CACHE["send_bool_ulong"] = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong
         )(("objc_msgSend", objc))
         _NS_CACHE["send_ptr_int"] = ctypes.CFUNCTYPE(
             ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
@@ -243,20 +248,66 @@ def front_pid() -> int | None:
         return None
 
 
-def activate_pid(pid: int) -> bool:
-    """Bring one application forward without System Events (fast, no automation permission).
+class _ProcessSerialNumber(ctypes.Structure):
+    _fields_ = [("high", ctypes.c_uint32), ("low", ctypes.c_uint32)]
 
-    NSApplicationActivateIgnoringOtherApps (2) is required since macOS 14: a plain
-    activateWithOptions:(AllWindows) call from a background process is silently ignored.
+
+def _force_front_pid(pid: int) -> bool:
+    """SkyLight front-process call for when cooperative activation refuses.
+
+    macOS 14+ ignores NSRunningApplication.activateWithOptions: from a background process
+    while the user is actively using another app; this private call is the only way to
+    honour a focus hand-back that the CLI has already promised.
     """
     try:
-        c = _ns_objc()
-        app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], int(pid))
-        if not app:
+        _, ax, _ = _load_frameworks()
+        if not hasattr(ax, "GetProcessForPID"):
             return False
-        return bool(c["send_bool3"](app, c["sel_activate"], 3))
+        ax.GetProcessForPID.argtypes = [ctypes.c_int32, ctypes.POINTER(_ProcessSerialNumber)]
+        ax.GetProcessForPID.restype = ctypes.c_int32
+        psn = _ProcessSerialNumber()
+        if int(ax.GetProcessForPID(int(pid), ctypes.byref(psn))) != 0:
+            return False
+        sky = ctypes.cdll.LoadLibrary(
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight"
+        )
+        fn = sky._SLPSSetFrontProcessWithOptions
+        fn.argtypes = [ctypes.POINTER(_ProcessSerialNumber), ctypes.c_uint32, ctypes.c_uint32]
+        fn.restype = ctypes.c_int32
+        return int(fn(ctypes.byref(psn), 0, 0x100)) == 0  # kSLPSUserGenerated
     except Exception:
         return False
+
+
+def activate_pid(pid: int, settle_s: float = 0.25) -> bool:
+    """Bring one application forward and verify it actually became frontmost.
+
+    Tries the public API first (NSApplicationActivateIgnoringOtherApps included; a plain
+    AllWindows call is ignored since macOS 14), then falls back to SkyLight when the
+    system's cooperative activation refuses the request.
+    """
+    pid = int(pid)
+    try:
+        c = _ns_objc()
+        app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], pid)
+        if app:
+            c["send_bool_ulong"](app, c["sel_activate"], 3)
+    except Exception:
+        pass
+
+    def _wait_front(seconds: float) -> bool:
+        deadline = time.monotonic() + max(0.02, seconds)
+        while time.monotonic() < deadline:
+            if front_pid() == pid:
+                return True
+            time.sleep(0.01)
+        return False
+
+    if _wait_front(settle_s):
+        return True
+    if _force_front_pid(pid):
+        return _wait_front(settle_s)
+    return False
 
 
 def restore_front_after_show(shown_pid: int, front_before: int | None, timeout_s: float = 1.0) -> bool:

@@ -56,8 +56,8 @@ class FakeAXDriver:
     def set_hidden(self, pid: int, hidden: bool) -> None:
         self.hidden = hidden
 
-    def ensure_main_window_silent(self, pid: int) -> tuple[bool, str]:
-        return True, "ok"
+    def ensure_main_window_silent(self, pid: int) -> tuple[bool, bool]:
+        return True, True
 
     def get_window_title(self, pid: int) -> str:
         return self.active_title
@@ -80,10 +80,11 @@ class FakeAXDriver:
             ]
         return {"hasWindow": True, "currentTitle": self.active_title, "conversations": convs}
 
-    def list_bookmarked_folders(self, pid: int) -> list[dict]:
-        return list(self.folders)
+    def list_bookmarked_folders(self, pid: int) -> list[str]:
+        # The real AX layer reports folder labels as plain strings.
+        return [f["name"] if isinstance(f, dict) else str(f) for f in self.folders]
 
-    def open_conversation(self, pid: int, target_title: str) -> tuple[bool, str]:
+    def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
         for c in self.conversations:
             if c["title"] == target_title:
                 self.active_title = target_title
@@ -107,11 +108,17 @@ class FakeAXDriver:
             "has_copy_button": True,
             "chunks": ["Prior answer"],
             "text": "Prior answer",
+            "truncated": False,
         }
 
     def write_prompt_and_submit(self, pid: int, prompt_text: str) -> tuple[bool, str]:
         self.submitted.append((self.active_title, prompt_text))
         return True, "submitted_composer_cleared"
+
+    def attach_workspace_folder(self, pid: int, workspace_path: str) -> tuple[bool, str]:
+        self.attached = getattr(self, "attached", [])
+        self.attached.append(workspace_path)
+        return True, "already_attached"
 
     def prepare_new_task_conversation(
         self,
@@ -583,6 +590,9 @@ class TestAXThinkingSummaryFilter(unittest.TestCase):
             def CFRelease(self, _ref: int) -> None:
                 pass
 
+            def CFEqual(self, a: int, b: int) -> bool:
+                return a == b
+
         # Parent 100 (assistant turn): [10=AXHeading(thinking), 11=AXStaticText(body), 12=AXGroup(toolbar)]
         # Parent 200 (user bubble):    [20=AXHeading(user message)]
         bridge = gemini_ax.MacOSAXBridge.__new__(gemini_ax.MacOSAXBridge)
@@ -979,6 +989,60 @@ class TestAuditRegressions(unittest.TestCase):
         saved = client.check_task_once(record, grace_seconds=0.0)
         self.assertNotEqual(saved["status"], "completed")
         self.assertEqual(saved.get("lastLookupError"), "ax_tree_truncated")
+
+    def test_create_dedupes_with_current_title_when_sidebar_is_hidden(self) -> None:
+        """R2-2: a live window title used to make the Chats-menu fallback dead code."""
+        drv = FakeAXDriver()
+        drv.conversations = []
+        drv.active_title = "Other Chat"
+        drv.menubar_titles = ["Reviewer"]
+        client = self._client(drv)
+        client.dispatch_task("Reviewer", "hello", create_if_missing=True)
+        self.assertFalse(getattr(drv, "prepared", None), "must reuse the existing chat")
+        self.assertTrue(drv.submitted)
+
+    def test_truncated_empty_reply_records_ax_tree_truncated(self) -> None:
+        """R2-4: truncation is what empties the reply in a long chat; it must be reported."""
+        drv = FakeAXDriver()
+        drv.poll_states = {
+            "Reviewer": [
+                {
+                    "has_window": True,
+                    "window_title": "Reviewer",
+                    "busy": False,
+                    "confirmation_card": None,
+                    "has_copy_button": True,
+                    "chunks": [],
+                    "text": "",
+                    "truncated": True,
+                }
+            ]
+        }
+        client = self._client(drv)
+        client.setup()
+        tid = "20261128-120003-trunc2"
+        record = self._record(tid)
+        gd.atomic_write_json(client.task_file(tid), record)
+        saved = client.check_task_once(record, grace_seconds=0.0)
+        self.assertEqual(saved.get("lastLookupError"), "ax_tree_truncated")
+
+    def test_save_alias_never_records_placeholder_titles(self) -> None:
+        """R2-6: "New chat" is shared by every empty conversation."""
+        client = self._client()
+        client.setup()
+        client.save_alias("My Task", "新对话")
+        client.save_alias("My Task", "New chat")
+        self.assertEqual(client.aliases(), {})
+
+    def test_save_alias_refuses_to_clobber_an_unreadable_table(self) -> None:
+        """R2-11: a read failure must not rewrite aliases.json as a one-entry table."""
+        client = self._client()
+        client.setup()
+        path = client.state_dir / "aliases.json"
+        path.write_text("{not json", encoding="utf-8")
+        with self.assertRaises(gd.GeminiCLIError):
+            client.save_alias("A", "B")
+        self.assertEqual(path.read_text(encoding="utf-8"), "{not json")
 
     def test_create_uses_menubar_when_sidebar_is_hidden(self) -> None:
         drv = FakeAXDriver()

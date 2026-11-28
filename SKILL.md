@@ -101,8 +101,8 @@ gemini-desktop tasks --limit 20 --json         # 查看本机近期派发的任�
 | 退出码 | 状态 / 错误码 | 处置方式 |
 | --- | --- | --- |
 | `0` | `completed` / 已入队 | 正常读取 `reply` 或 `taskId`。 |
-| `1` | `timeout` / 单次 `poll` 时仍在生成 | Gemini 仍在生成，或模型没输出哨兵且尚未达到稳定门槛（无哨兵时最长需 12–25 秒）。非阻塞的单次 `poll <taskId>` 在任务仍 `in_flight` 时也返回 1。**不要重发新单**，直接 `gemini-desktop poll <taskId> --wait` 续接。超时结果里若带 `lastLookupError` / `lastSeenTitles`，说明是找不到对话而非生成慢，按这两个字段核对标题。 |
-| `2` | `ax_not_trusted` / `screen_locked` / `gemini_not_running` / `app_hidden` / `app_not_full_view` / 参数错误 | 按 `error` 字段修复前置条件（亮屏、拉起 App、补辅助功能权限或核对 `--chat` 精确标题）。`app_hidden` / `app_not_full_view` 表示 Gemini 窗口被隐藏或不是全尺寸：CLI 不会为了成功把窗口唤到前台，先点一下菜单栏的 Gemini 让窗口出现，再重试。若窗口是被关闭的（应用仍在运行），CLI 会自动恢复窗口并立刻把前台还给原应用。 |
+| `1` | `timeout` / 单次 `poll` 时仍在生成 | Gemini 仍在生成，或模型没输出哨兵且尚未达到稳定门槛（无哨兵时最长需 12–25 秒）。非阻塞的单次 `poll <taskId>` 在任务仍 `in_flight` 时也返回 1。**不要重发新单**，直接 `gemini-desktop poll <taskId> --wait` 续接。超时结果里若带 `lastLookupError` / `lastSeenTitles`，说明是找不到对话而非生成慢，按这两个字段核对标题；若 `lastLookupError == "ax_tree_truncated"`，是对话太长、AX 树仍被截断，换新对话继续，不要反复重试。 |
+| `2` | `ax_not_trusted` / `screen_locked` / `gemini_not_running` / `app_hidden` / `app_not_full_view` / 参数错误 | 按 `error` 字段修复前置条件（亮屏、拉起 App、补辅助功能权限或核对 `--chat` 精确标题）。`app_hidden` / `app_not_full_view` 表示 Gemini 窗口被隐藏或不是全尺寸：CLI 不会为了成功把窗口唤到前台，先点一下菜单栏的 Gemini 让窗口出现，再重试。若窗口是被关闭的（应用仍在运行），CLI 会自动恢复窗口并立刻把前台还给原应用。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可。 |
 | `3` | `needs_attention` | `Gemini.app` 弹出了人工确认/权限卡片，或 **澄清提问卡**（`confirmationCard: "clarifying_questions"`，Task 模式常主动追问范围/交付方式）；停下来提示用户在 `Gemini.app` 选完并提交，之后再 `gemini-desktop poll <taskId> --wait` 接回结果（或一开始加 `--wait-attention`）。要减少追问，提示词开头写明「不要提问、直接给结论」。 |
 | `4` | `chat_busy` | 目标对话正在生成（仅传 `--fail-if-busy` 时立即返回；默认会等最多 60s 空闲再发）。 |
 
