@@ -173,7 +173,7 @@ gemini-desktop model --clear-default      # 取消约束
 {"schemaVersion": 1, "defaultWorkspace": "/Users/you/agentwork"}
 ```
 
-挂载后 Gemini 可以读该目录（含子目录），也能在里面创建文件。纯问答不需要文件时加
+工作区在 Gemini 界面里只按目录名匹配：两个同名但路径不同的目录无法区分，可能挂错或误判已挂载，请避免使用同名目录。挂载后 Gemini 可以读该目录（含子目录），也能在里面创建文件。纯问答不需要文件时加
 `--no-workspace`；`--workspace /abs/dir` 可以临时换一个目录，前提是它已经出现在
 Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 
@@ -193,7 +193,7 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 ## 开发
 
 ```bash
-./scripts/check.sh    # 134 项离线单测，不碰真实 Gemini
+./scripts/check.sh    # 140 项离线单测，不碰真实 Gemini
 ```
 
 仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。

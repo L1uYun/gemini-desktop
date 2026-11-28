@@ -1281,10 +1281,12 @@ class MacOSAXBridge:
                         # An exact item is also an ellipsis match of the same truncated text;
                         # merge by element so "exact + another prefix row" stays ambiguous.
                         candidates = {el for el, _ in exact} | {el for el, _ in ellipsis}
-                        if len(candidates) > 1:
-                            return "ambiguous"
-                    elif len(exact) > 1 or len(ellipsis) > 1:
-                        # Two chats rendered as the same label cannot be told apart.
+                        ambiguous = len(candidates) > 1
+                    else:
+                        # A unique exact item always wins; other chats merely truncating to a
+                        # shared prefix are not candidates for this full title.
+                        ambiguous = len(exact) > 1 or (not exact and len(ellipsis) > 1)
+                    if ambiguous:
                         return "ambiguous"
                     if exact:
                         chosen = exact[0][0]
@@ -1520,7 +1522,18 @@ class MacOSAXBridge:
                 el, "AXTitle"
             ).strip()
             desc = parse_sidebar_row_label(raw)["title"] if raw else ""
-            if desc and (titles_equal(desc, target_title) or titles_ellipsis_match(desc, target_title)):
+            matched = bool(desc) and (
+                titles_equal(desc, target_title) or titles_ellipsis_match(desc, target_title)
+            )
+            if not matched and desc:
+                # Result rows may append a date/section after the title ("Weekly Sync、昨天");
+                # the title itself is the prefix before the separator.
+                stem = target_title.rstrip("….").strip()
+                if len(stem) >= 10:
+                    matched = desc.startswith(stem + "、") or desc.startswith(
+                        stem + ","
+                    ) or desc.startswith(stem + "，")
+            if matched:
                 if not any(self.cf.CFEqual(el, other) for other in found):
                     self.cf.CFRetain(el)
                     found.append(el)
@@ -1698,11 +1711,17 @@ class MacOSAXBridge:
                             # rendered identically; pressing the first would silently address
                             # the wrong one, and later fallbacks could see only one of them.
                             target_truncated = target.endswith(("…", "..."))
-                            if (
-                                len(exact_hits) > 1
-                                or len(ellipsis_hits) > 1
-                                or (target_truncated and exact_hits and ellipsis_hits)
-                            ):
+                            if target_truncated:
+                                ambiguous = bool(
+                                    len(exact_hits) > 1
+                                    or len(ellipsis_hits) > 1
+                                    or (exact_hits and ellipsis_hits)
+                                )
+                            else:
+                                ambiguous = len(exact_hits) > 1 or (
+                                    not exact_hits and len(ellipsis_hits) > 1
+                                )
+                            if ambiguous:
                                 return "ambiguous" if press else "match_found"
                             if not exact_hits and not ellipsis_hits:
                                 return ""

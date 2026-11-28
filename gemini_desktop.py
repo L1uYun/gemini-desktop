@@ -1375,13 +1375,16 @@ class GeminiDesktopClient:
         msg = data.get("message")
         if not isinstance(msg, str) or not msg.strip() or "\x00" in msg:
             return None
-        # Archive consumed outbox file
+        # The caller archives the file only after the completed record is on disk; moving it
+        # here would lose the receipt if that write fails or the process dies in between.
+        return msg.strip()
+
+    def _archive_outbox(self, task_id: str) -> None:
         dest = self.state_dir / "done" / f"{task_id}.outbox.json"
         try:
-            os.replace(path, dest)
+            os.replace(self.outbox_file(task_id), dest)
         except OSError:
             pass
-        return msg.strip()
 
     def _run_on_done(self, cmd: str, result: dict[str, Any]) -> dict[str, Any]:
         env = os.environ.copy()
@@ -1477,6 +1480,11 @@ class GeminiDesktopClient:
             fresh_chat = False
             create_pending = bool(create_if_missing)
             rename_create_pending = False
+            # Set when dedupe matched only via a truncated sidebar row and opening that row
+            # failed to verify the longer requested title. The row was another chat sharing
+            # the prefix, so --create must proceed instead of failing the dispatch.
+            force_create = False
+            prefix_only_match = False
             deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
             while True:
                 drv, pid = self.require_ready_gui()
@@ -1732,7 +1740,7 @@ class GeminiDesktopClient:
             if outbox_msg is not None:
                 clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
                 now_ts = now_iso()
-                return _persist(
+                result = _persist(
                     {
                         "status": "completed",
                         "channel": "outbox_json",
@@ -1742,13 +1750,16 @@ class GeminiDesktopClient:
                         "lastLookupError": None,
                     }
                 )
+                self._archive_outbox(tid)
+                return result
 
         drv, pid = self.require_ready_gui()
 
         # 2. Lightweight sidebar check first (only the recent window: a full 700+ row scan
         #    costs 15s, and an in-flight task is always near the top of the sidebar).
         badge: str | None = None
-        badge_matches: list[Any] = []
+        badge_pending: str | None = None
+        badge_rows: list[tuple[str, Any]] = []
         seen_titles: list[str] = []
         sidebar_titles: set[str] = set()
         sidebar_ok = False
@@ -1773,7 +1784,7 @@ class GeminiDesktopClient:
                     if len(seen_titles) < 10:
                         seen_titles.append(t)
                     if _title_is_candidate(t):
-                        badge_matches.append(c.get("badge"))
+                        badge_rows.append((t, c.get("badge")))
 
             # Task mode hides the sidebar entirely, so the only visible listing is the Chats
             # menu (recent titles). Without this fallback every lookup degrades to comparing
@@ -1790,15 +1801,28 @@ class GeminiDesktopClient:
                         if len(seen_titles) < 10 and t not in seen_titles:
                             seen_titles.append(t)
                         if t in candidates:
-                            badge_matches.append(c.get("badge"))
+                            badge_rows.append((t, c.get("badge")))
         except Exception:
             badge = None
-            badge_matches.clear()
+            badge_rows.clear()
 
         # A truncated title can match another chat's row; reading its badge would report the
-        # wrong chat's state (spurious needs_attention or a task stuck in_flight).
-        if len(badge_matches) == 1:
-            badge = badge_matches[0]
+        # wrong chat's state (spurious needs_attention or a task stuck in_flight). Exact
+        # matches and a truncated *target* are safe; a prefix-only attribution for a longer
+        # full title is applied only after the opened window title verifies.
+        if len(badge_rows) == 1:
+            row_title, row_badge = badge_rows[0]
+            exact_attr = any(
+                gemini_ax.titles_equal(c, row_title) for c in candidates
+            )
+            truncated_target = any(
+                c.endswith(("…", "...")) and gemini_ax.titles_ellipsis_match(c, row_title)
+                for c in candidates
+            )
+            if exact_attr or truncated_target:
+                badge = row_badge
+            else:
+                badge_pending = row_badge
 
         # A title carrying the taskId survives Gemini's rewrites; try it before any alias.
         tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
@@ -1817,39 +1841,13 @@ class GeminiDesktopClient:
                 }
             )
 
-        if badge == "needs_attention":
-            # Clear the completion clocks as well: after the user answers the card, a stale
-            # stability window from before the pause could complete the task immediately.
-            return _persist(
-                {
-                    "status": "needs_attention",
-                    "idleSince": None,
-                    "stableSince": None,
-                    "stableCount": 0,
-                    "lastReplyHash": None,
-                    "updatedAt": now_iso(),
-                }
-            )
-
-        if badge == "in_progress":
-            state["idle_since"] = None
-            state["stable_since"] = None
-            state["stable_count"] = 0
-            state["last_poll_len"] = None
-            state["last_poll_text"] = None
-            state["saw_activity"] = True
-            # Clear the persisted clocks as well: a one-shot poll runs in a fresh process,
-            # so a stale idleSince/stableSince left on disk would let the next check skip a
-            # grace window it never actually waited for.
-            if (
-                record.get("status") != "in_flight"
-                or record.get("idleSince")
-                or record.get("stableSince")
-                or record.get("lastReplyHash")
-            ):
-                _persist(
+        def _apply_badge(value: str | None) -> dict[str, Any] | None:
+            if value == "needs_attention":
+                # Clear the completion clocks as well: after the user answers the card, a stale
+                # stability window from before the pause could complete the task immediately.
+                return _persist(
                     {
-                        "status": "in_flight",
+                        "status": "needs_attention",
                         "idleSince": None,
                         "stableSince": None,
                         "stableCount": 0,
@@ -1857,7 +1855,38 @@ class GeminiDesktopClient:
                         "updatedAt": now_iso(),
                     }
                 )
-            return record
+            if value == "in_progress":
+                state["idle_since"] = None
+                state["stable_since"] = None
+                state["stable_count"] = 0
+                state["last_poll_len"] = None
+                state["last_poll_text"] = None
+                state["saw_activity"] = True
+                # Clear the persisted clocks as well: a one-shot poll runs in a fresh process,
+                # so a stale idleSince/stableSince left on disk would let the next check skip a
+                # grace window it never actually waited for.
+                if (
+                    record.get("status") != "in_flight"
+                    or record.get("idleSince")
+                    or record.get("stableSince")
+                    or record.get("lastReplyHash")
+                ):
+                    _persist(
+                        {
+                            "status": "in_flight",
+                            "idleSince": None,
+                            "stableSince": None,
+                            "stableCount": 0,
+                            "lastReplyHash": None,
+                            "updatedAt": now_iso(),
+                        }
+                    )
+                return record
+            return None
+
+        early_badge = _apply_badge(badge)
+        if early_badge is not None:
+            return early_badge
 
         # Wait grace period after becoming idle (allows outbox write or streaming settle).
         # Skip the extra grace delay in AX-only mode when the sidebar already reports "ready".
@@ -1893,7 +1922,7 @@ class GeminiDesktopClient:
             if outbox_msg is not None:
                 clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
                 now_ts = now_iso()
-                return _persist(
+                result = _persist(
                     {
                         "status": "completed",
                         "channel": "outbox_json",
@@ -1903,6 +1932,8 @@ class GeminiDesktopClient:
                         "lastLookupError": None,
                     }
                 )
+                self._archive_outbox(tid)
+                return result
 
         # 3. Fallback / AX capture channel
         ok_win = False
@@ -1980,6 +2011,10 @@ class GeminiDesktopClient:
             # Gemini can rewrite the title again after we opened it; the taskId embedded in
             # the conversation body is the ground truth that this is the right chat.
             return _record_lookup_failure(f"title_mismatch:{active_now or '(empty)'}")
+        if badge is None and badge_pending:
+            late_badge = _apply_badge(badge_pending)
+            if late_badge is not None:
+                return late_badge
         updates: dict[str, Any] = {}
         if (
             active_now

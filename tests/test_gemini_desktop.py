@@ -90,6 +90,8 @@ class FakeAXDriver:
         return [f["name"] if isinstance(f, dict) else str(f) for f in self.folders]
 
     def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
+        if target_title == self.active_title:
+            return True, "already_open"
         for c in self.conversations:
             if c["title"] == target_title:
                 self.active_title = target_title
@@ -1972,7 +1974,8 @@ class TestR6Regressions(unittest.TestCase):
         truncated = "A very long conversation title…"
         drv = FakeAXDriver()
         drv.conversations = [{"title": truncated, "pinned": False, "badge": "in_progress"}]
-        drv.active_title = "Other chat"
+        # The full title is what the open chat shows; the sidebar row is its truncated form.
+        drv.active_title = full
         client = self._client(drv)
         client.setup()
         rec = {
@@ -1990,7 +1993,7 @@ class TestR6Regressions(unittest.TestCase):
         out = client.check_task_once(rec, grace_seconds=0.0)
         self.assertEqual(out.get("status"), "in_flight")
         self.assertIsNone(out.get("lastLookupError"))
-        self.assertEqual(drv.active_title, "Other chat")
+        self.assertEqual(drv.active_title, full)
 
     def test_prepare_restores_a_visible_closed_window_before_the_preflight(self) -> None:
         bridge = _PrepareOrderStub()
@@ -2486,6 +2489,129 @@ class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
             if name == "AXDescription":
                 return desc
         return ""
+
+
+class _PrefixOpenFailDriver(FakeAXDriver):
+    """A prefix-only dedupe hit whose open cannot verify the requested long title."""
+
+    def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
+        return False, "title_verification_failed"
+
+
+class TestR12Regressions(unittest.TestCase):
+    """Guards for the twelfth review: prefix-only dedupe must not block --create, badges
+    must not cross chats, outbox receipts survive a failed completion write, and a unique
+    exact row wins over longer chats that truncate to the same prefix."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, chat: str) -> dict:
+        return {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat,
+            "requestedChat": chat,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+
+    def test_prefix_only_dedupe_falls_back_to_create(self) -> None:
+        drv = _PrefixOpenFailDriver()
+        drv.conversations = [
+            {"title": "Gemini Desktop R12 Code Review Part 1…", "pinned": False, "badge": None}
+        ]
+        drv.active_title = "Some other chat"
+        client = self._client(drv)
+        record = client.dispatch_task(
+            "Gemini Desktop R12 Code Review Part 2",
+            "hello",
+            create_if_missing=True,
+            wait_for_reply_on_create=False,
+        )
+        self.assertTrue(drv.prepared, "the dispatch must create instead of failing")
+        self.assertEqual(len(drv.submitted), 1)
+        self.assertEqual(record["status"], "in_flight")
+
+    def test_badge_from_a_prefix_row_is_not_applied_before_open_verifies(self) -> None:
+        full = "Gemini Desktop R12 Code Review Part 2"
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": "Gemini Desktop R12 Code Review Part 1…", "pinned": False, "badge": "needs_attention"}
+        ]
+        drv.active_title = "Some other chat"
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-140000-r12bad"
+        rec = self._record(tid, full)
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertNotEqual(out.get("status"), "needs_attention")
+        self.assertEqual(out.get("lastLookupError"), "conversation_not_found")
+
+    def test_outbox_receipt_survives_a_failed_completion_write(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-140001-r12obx"
+        rec = self._record(tid, "Reviewer")
+        gd.atomic_write_json(client.task_file(tid), rec)
+        gd.atomic_write_json(client.outbox_file(tid), {"taskId": tid, "message": "from outbox"})
+        with patch.object(
+            client,
+            "update_task",
+            side_effect=gd.GeminiCLIError("write_failed", "disk full"),
+        ):
+            with self.assertRaises(gd.GeminiCLIError):
+                client.check_task_once(rec, grace_seconds=0.0)
+        self.assertTrue(client.outbox_file(tid).exists(), "receipt must not be archived on failure")
+        self.assertFalse((self.state_dir / "done" / f"{tid}.outbox.json").exists())
+        # The next poll must still see the receipt and complete the task.
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "completed")
+        self.assertEqual(out.get("reply"), "from outbox")
+        self.assertFalse(client.outbox_file(tid).exists())
+        self.assertTrue((self.state_dir / "done" / f"{tid}.outbox.json").exists())
+
+    def test_unique_exact_row_beats_two_prefix_rows(self) -> None:
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=["Weekly Review", "Weekly Review Alpha…", "Weekly Review Beta…"],
+            after_title="Weekly Review",
+        )
+        ok, method = bridge.open_conversation(1, "Weekly Review", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "sidebar")
+
+    def test_chats_menu_unique_exact_item_beats_two_prefix_items(self) -> None:
+        bridge = _MenuMultiStub(
+            ["Weekly Review", "Weekly Review Alpha…", "Weekly Review Beta…"]
+        )
+        self.assertEqual(
+            bridge._press_menubar_conversation(1, 2, "Weekly Review"), "menubar"
+        )
+
+    def test_search_rows_with_date_suffixes_are_ambiguous(self) -> None:
+        stub = _SearchRowStub(
+            [
+                (1, "gemini_search_row_1", "Weekly Sync、今天"),
+                (2, "gemini_search_row_2", "Weekly Sync、昨天"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], "Weekly Sync")
+        self.assertIsNone(hit)
+        self.assertTrue(ambiguous)
 
 
 class _SearchAmbiguousStub(_OpenStub):
