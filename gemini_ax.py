@@ -1349,25 +1349,38 @@ class MacOSAXBridge:
                 outline = self._ensure_sidebar_open(pid, win)
                 if outline is not None:
                     try:
+                        def _press_and_verify(btn: int, expected_prefix: str) -> bool:
+                            # SwiftUI row buttons report -25205 (action unsupported) even though
+                            # the press does switch the conversation. Trusting the return code
+                            # made every open fall through to the slow menu-bar path.
+                            self.perform_action(btn, "AXPress")
+                            deadline = time.monotonic() + 0.8
+                            while time.monotonic() < deadline:
+                                cur = self.get_window_title(pid)
+                                if cur == target or (expected_prefix and cur.startswith(expected_prefix)):
+                                    return True
+                                time.sleep(0.05)
+                            return False
+
                         def _try_press_in_batch(
                             batch: list[tuple[int, dict[str, Any]]],
                         ) -> str:
                             for btn, parsed in batch:
                                 if parsed["title"] == target:
-                                    if self.perform_action(btn, "AXPress") == 0:
+                                    if _press_and_verify(btn, ""):
                                         return "sidebar"
                                     return ""
                             # Only match truncated rows when SwiftUI explicitly rendered an ellipsis
                             # and the stem uniquely identifies a single row in the batch.
-                            ellipsis_hits: list[int] = []
+                            ellipsis_hits: list[tuple[int, str]] = []
                             for btn, parsed in batch:
                                 t = parsed["title"]
                                 if t.endswith(("…", "...")):
                                     stem = t.rstrip("….").strip()
                                     if len(stem) >= 10 and target.startswith(stem):
-                                        ellipsis_hits.append(btn)
+                                        ellipsis_hits.append((btn, stem))
                             if len(ellipsis_hits) == 1:
-                                if self.perform_action(ellipsis_hits[0], "AXPress") == 0:
+                                if _press_and_verify(ellipsis_hits[0][0], ellipsis_hits[0][1]):
                                     return "sidebar_ellipsis"
                             return ""
 
