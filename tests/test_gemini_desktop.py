@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""Offline unit tests for gemini_desktop CLI and sentinel/outbox/AX flows."""
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+REPO_DIR = Path(__file__).resolve().parent.parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+import gemini_desktop as gd  # noqa: E402
+
+
+class FakeAXDriver:
+    def __init__(self) -> None:
+        self._probes = {
+            "platform": "darwin",
+            "axTrusted": True,
+            "screenLocked": False,
+            "geminiRunning": True,
+            "geminiPid": 4242,
+        }
+        self.active_title = "Reviewer"
+        self.conversations: list[dict] = [
+            {"title": "Reviewer", "pinned": False, "badge": None},
+            {"title": "Research", "pinned": True, "badge": "in_progress"},
+        ]
+        self.folders: list[dict] = [
+            {"name": "agentwork", "path": "/Users/test/agentwork"},
+        ]
+        self.poll_states: dict[str, list[dict]] = {}
+        self.submitted: list[tuple[str, str]] = []
+        self.created: list[dict] = []
+        self.model = "Hydrogen"
+        self.model_cycle = ["Hydrogen", "Neon", "Oxygen"]
+
+    def probes(self) -> dict:
+        return dict(self._probes)
+
+    def get_selected_model(self, pid: int) -> str:
+        return self.model
+
+    def is_hidden(self, pid: int) -> bool:
+        return bool(getattr(self, "hidden", False))
+
+    def set_hidden(self, pid: int, hidden: bool) -> None:
+        self.hidden = hidden
+
+    def ensure_main_window_silent(self, pid: int) -> tuple[bool, str]:
+        return True, "ok"
+
+    def get_window_title(self, pid: int) -> str:
+        return self.active_title
+
+    def list_conversations(
+        self,
+        pid: int,
+        include_menubar: bool = True,
+        max_sidebar: int | None = None,
+    ) -> dict:
+        convs = list(self.conversations)
+        if max_sidebar is not None:
+            convs = convs[:max_sidebar]
+        return {"hasWindow": True, "currentTitle": self.active_title, "conversations": convs}
+
+    def list_bookmarked_folders(self, pid: int) -> list[dict]:
+        return list(self.folders)
+
+    def open_conversation(self, pid: int, target_title: str) -> tuple[bool, str]:
+        for c in self.conversations:
+            if c["title"] == target_title:
+                self.active_title = target_title
+                return True, "sidebar"
+        return False, "conversation_not_found"
+
+    def poll_conversation(self, pid: int) -> dict:
+        queue = self.poll_states.get(self.active_title)
+        if queue:
+            if len(queue) > 1:
+                return queue.pop(0)
+            return queue[0]
+        return {
+            "has_window": True,
+            "window_title": self.active_title,
+            "busy": False,
+            "confirmation_card": None,
+            "has_copy_button": True,
+            "chunks": ["Prior answer"],
+            "text": "Prior answer",
+        }
+
+    def write_prompt_and_submit(self, pid: int, prompt_text: str) -> tuple[bool, str]:
+        self.submitted.append((self.active_title, prompt_text))
+        return True, "submitted_composer_cleared"
+
+    def prepare_new_task_conversation(
+        self,
+        pid: int,
+        workspace_path: str | None = None,
+    ) -> tuple[bool, str]:
+        self.prepared = getattr(self, "prepared", [])
+        self.prepared.append({"workspace": workspace_path})
+        self.active_title = "新对话"
+        return True, "ready"
+
+    def wait_for_chat_title(self, pid: int, timeout_s: float = 3.0) -> str:
+        # Simulate Gemini naming the chat from the first real message.
+        if self.active_title in ("新对话", "", "New chat"):
+            raw = self.submitted[-1][1] if self.submitted else "新对话"
+            body = raw.split("--- TASK ---", 1)[-1].strip() or "新对话"
+            self.active_title = body.splitlines()[0][:24] + "（稳定）"
+            self.conversations.append({"title": self.active_title, "pinned": False, "badge": None})
+        return self.active_title
+
+    def create_task_conversation(
+        self,
+        pid: int,
+        target_title: str,
+        init_prompt: str,
+        workspace_path: str | None = None,
+        wait_s: float = 35.0,
+        rename: bool = True,
+        wait_for_reply: bool = True,
+        title_settle: float = 6.0,
+    ) -> tuple[bool, str, str]:
+        self.title_settle_used = title_settle
+        self.wait_for_reply_used = wait_for_reply
+        auto_title = f"{init_prompt.strip().splitlines()[0][:40]}"
+        self.created.append(
+            {
+                "title": target_title,
+                "init_prompt": init_prompt,
+                "workspace": workspace_path,
+                "rename": rename,
+            }
+        )
+        final = target_title if rename else auto_title
+        # Gemini rewrites the auto-generated title once after the first reply.
+        if not rename and final:
+            final = f"{final}（稳定）"
+        self.conversations.append({"title": final, "pinned": False, "badge": None})
+        self.active_title = final
+        return True, final, ("renamed" if rename else "auto_titled")
+
+
+class TestPromptAndExtraction(unittest.TestCase):
+    def test_split_sentinel_prompt_echo_immunity(self) -> None:
+        tid = "20261127-120000-abc123"
+        outbox = Path("/tmp/outbox/20261127-120000-abc123.json")
+        framed = gd.build_framed_prompt(tid, "请审查核心模块。", outbox, reply_mode="auto")
+        self.assertIn(f"[[GEMINI_CLI_START:{tid}]]", framed)
+        # Unbroken done sentinel MUST NOT exist in prompt text
+        self.assertNotIn(f"[[GEMINI_CLI_DONE:{tid}]]", framed)
+
+        # Prompt echoed alone must not trigger sentinel completion
+        has_sentinel, reply = gd.extract_gemini_reply(
+            framed,
+            tid,
+            current_chunks=[framed],
+        )
+        self.assertFalse(has_sentinel)
+        self.assertEqual(reply, "")
+
+    def test_extract_reply_ignores_prior_turns_and_chrome_zh_cn(self) -> None:
+        tid = "20261127-120001-def456"
+        chunks = [
+            "旧问题",
+            "旧回答\n[[GEMINI_CLI_DONE:20261127-110000-old111]]",
+            f"[[GEMINI_CLI_START:{tid}]]\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\n分析日志",
+            "Gemini 说",
+            "显示思路",
+            "发现 2 个中文 UTF-8 编码问题：\n1. 头部缺失\n2. 截断边界",
+            f"[[GEMINI_CLI_DONE:{tid}]]",
+            "拷贝",
+            "接下来做什么？",
+        ]
+        has_sentinel, reply = gd.extract_gemini_reply(
+            "\n".join(chunks),
+            tid,
+            baseline_chunks=chunks[:2],
+            current_chunks=chunks,
+        )
+        self.assertTrue(has_sentinel)
+        self.assertIn("发现 2 个中文 UTF-8 编码问题", reply)
+        self.assertNotIn("旧回答", reply)
+        self.assertNotIn("Gemini 说", reply)
+        self.assertNotIn("[[GEMINI_CLI_DONE:", reply)
+
+    def test_extract_reply_raw_mode_strips_user_bubble(self) -> None:
+        baseline = ["历史问", "历史答"]
+        current = ["历史问", "历史答", "你好，请回复 OK", "Gemini 说", "OK，已收到。"]
+        has_sentinel, reply = gd.extract_gemini_reply(
+            "\n".join(current),
+            "t1",
+            baseline_chunks=baseline,
+            current_chunks=current,
+            raw_mode=True,
+            sent_message="你好，请回复 OK",
+        )
+        self.assertFalse(has_sentinel)
+        self.assertEqual(reply, "OK，已收到。")
+
+
+class TestCLIFlows(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.drv = FakeAXDriver()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_chats_and_folders(self) -> None:
+        code, out, _ = self._run_cli(["chats", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        data = json.loads(out)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["currentTitle"], "Reviewer")
+        self.assertEqual(len(data["conversations"]), 2)
+
+        code, txt_out, _ = self._run_cli(["chats"])
+        self.assertEqual(code, gd.EXIT_OK)
+        self.assertIn("Active window: 'Reviewer'", txt_out)
+        self.assertIn("1. Reviewer", txt_out)
+
+        code, out, _ = self._run_cli(["folders", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        self.assertEqual(json.loads(out)["folders"][0]["name"], "agentwork")
+
+    def test_ask_sync_via_ax_sentinel_and_out_file_and_on_done(self) -> None:
+        tid = "task-sync-001"
+        out_file = Path(self.tmp.name) / "reply.txt"
+        hook_file = Path(self.tmp.name) / "hook.txt"
+
+        self.drv.poll_states["Reviewer"] = [
+            # Initial pre-dispatch poll
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "chunks": ["old msg"],
+                "text": "old msg",
+            },
+            # First post-dispatch poll: busy
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": True,
+                "confirmation_card": None,
+                "chunks": ["old msg"],
+                "text": "old msg",
+            },
+            # Second poll: final reply with sentinel
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "chunks": [
+                    "old msg",
+                    f"[[GEMINI_CLI_START:{tid}]]\n--- TASK ---\n检查中文",
+                    f"中文审阅完成：一切正常。\n[[GEMINI_CLI_DONE:{tid}]]",
+                ],
+                "text": f"old msg\n[[GEMINI_CLI_START:{tid}]]\n中文审阅完成：一切正常。\n[[GEMINI_CLI_DONE:{tid}]]",
+            },
+        ]
+
+        code, out, err = self._run_cli(
+            [
+                "ask",
+                "--chat",
+                "Reviewer",
+                "--task-id",
+                tid,
+                "-m",
+                "检查中文",
+                "--grace",
+                "0",
+                "--poll-interval",
+                "0.2",
+                "--timeout",
+                "10",
+                "--out",
+                str(out_file),
+                "--on-done",
+                f"printf '%s|%s|' \"$GEMINI_TASK_ID\" \"$GEMINI_CHANNEL\" > {hook_file} && cat >> {hook_file}",
+                "--json",
+            ]
+        )
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        res = json.loads(out)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["channel"], "ax_sentinel")
+        self.assertEqual(res["reply"], "中文审阅完成：一切正常。")
+        self.assertEqual(out_file.read_text(encoding="utf-8").strip(), "中文审阅完成：一切正常。")
+        self.assertEqual(hook_file.read_text(encoding="utf-8"), f"{tid}|ax_sentinel|中文审阅完成：一切正常。")
+
+    def test_ask_async_then_outbox_poll(self) -> None:
+        tid = "task-async-outbox"
+        code, out, _ = self._run_cli(
+            ["ask", "--chat", "Reviewer", "--task-id", tid, "--no-wait", "-m", "写报告", "--json"]
+        )
+        self.assertEqual(code, gd.EXIT_OK)
+        res = json.loads(out)
+        self.assertEqual(res["status"], "in_flight")
+
+        # Simulate Gemini writing structured outbox receipt
+        outbox_path = Path(res["outboxPath"])
+        gd.atomic_write_json(outbox_path, {"taskId": tid, "message": "结构化报告完成 /tmp/report.md"})
+
+        code, out, _ = self._run_cli(["poll", tid, "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        polled = json.loads(out)
+        self.assertEqual(polled["channel"], "outbox_json")
+        self.assertEqual(polled["reply"], "结构化报告完成 /tmp/report.md")
+        self.assertFalse(outbox_path.exists())
+        self.assertTrue((self.state_dir / "done" / f"{tid}.outbox.json").exists())
+
+    def test_needs_attention_returns_exit_3_and_can_resume(self) -> None:
+        tid = "task-attn-001"
+        self.drv.poll_states["Reviewer"] = [
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "chunks": ["init"],
+                "text": "init",
+            },
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": "ActionCardRemyConfirmationCard",
+                "chunks": ["init"],
+                "text": "init",
+            },
+        ]
+        code, out, _ = self._run_cli(
+            [
+                "ask",
+                "--chat",
+                "Reviewer",
+                "--task-id",
+                tid,
+                "-m",
+                "执行操作",
+                "--grace",
+                "0",
+                "--poll-interval",
+                "0.2",
+                "--json",
+            ]
+        )
+        self.assertEqual(code, gd.EXIT_NEEDS_ATTENTION)
+        self.assertEqual(json.loads(out)["status"], "needs_attention")
+
+        # User confirms card, Gemini writes outbox receipt, resume via poll
+        gd.atomic_write_json(self.state_dir / "outbox" / f"{tid}.json", {"taskId": tid, "message": "已执行完毕"})
+        code, out, _ = self._run_cli(["poll", tid])
+        self.assertEqual(code, gd.EXIT_OK)
+        self.assertEqual(out.strip(), "已执行完毕")
+
+    def test_fail_if_busy_returns_exit_4(self) -> None:
+        self.drv.poll_states["Reviewer"] = [
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": True,
+                "confirmation_card": None,
+                "chunks": [],
+                "text": "",
+            }
+        ]
+        code, out, _ = self._run_cli(
+            ["ask", "--chat", "Reviewer", "-m", "hello", "--fail-if-busy", "--json"]
+        )
+        self.assertEqual(code, gd.EXIT_BUSY)
+        self.assertEqual(json.loads(out)["error"], "chat_busy")
+
+    def test_create_if_missing_creates_chat_before_dispatch(self) -> None:
+        ws = Path(self.tmp.name) / "ws"
+        ws.mkdir()
+        code, out, _ = self._run_cli(
+            [
+                "ask",
+                "--chat",
+                "New Worker",
+                "--create",
+                "--workspace",
+                str(ws),
+                "--no-wait",
+                "-m",
+                "开始任务",
+                "--json",
+            ]
+        )
+        self.assertEqual(code, gd.EXIT_OK)
+        self.assertEqual(len(self.drv.prepared), 1)
+        self.assertEqual(self.drv.prepared[0]["workspace"], str(ws.resolve()))
+        self.assertEqual(self.drv.created, [])
+
+    def test_symlink_outbox_rejected_and_strict_json(self) -> None:
+        with self.assertRaises(gd.GeminiCLIError):
+            gd.decode_strict_json('{"a": 1, "a": 2}')
+        with self.assertRaises(gd.GeminiCLIError):
+            gd.decode_strict_json('{"x": NaN}')
+
+        target = Path(self.tmp.name) / "secret.txt"
+        target.write_text("secret", encoding="utf-8")
+        link = Path(self.tmp.name) / "link.json"
+        link.symlink_to(target)
+        with self.assertRaises(OSError):
+            gd.read_regular_bytes(link, 1024)
+
+    def test_one_shot_poll_captures_ax_sentinel_immediately(self) -> None:
+        tid = "task-oneshot-ax"
+        self._run_cli(["ask", "--chat", "Reviewer", "--task-id", tid, "--no-wait", "-m", "输出代码块", "--json"])
+        self.drv.poll_states["Reviewer"] = [
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "chunks": [
+                    f"[[GEMINI_CLI_START:{tid}]]\n--- TASK ---\n输出代码块",
+                    f"这里是代码块结果：\n```json\n{{\"ok\": true}}\n```\n[[GEMINI_CLI_DONE:{tid}]]",
+                ],
+                "text": f"[[GEMINI_CLI_START:{tid}]]\n这里是代码块结果：\n```json\n{{\"ok\": true}}\n```\n[[GEMINI_CLI_DONE:{tid}]]",
+            }
+        ]
+        code, out, _ = self._run_cli(["poll", tid, "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        polled = json.loads(out)
+        self.assertEqual(polled["channel"], "ax_sentinel")
+        self.assertIn("```json", polled["reply"])
+
+    def test_no_false_completion_on_midstream_pause(self) -> None:
+        tid = "task-midstream-pause"
+        client = gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=self.drv)
+        record = client.dispatch_task("Reviewer", "执行多步分析", task_id=tid, reply_mode="ax")
+
+        prompt_chunk = f"[[GEMINI_CLI_START:{tid}]]\n--- TASK ---\n执行多步分析"
+        part_a = "第一阶段分析完成：已读取配置。"
+        part_b = "第一阶段分析完成：已读取配置。\n第二阶段分析完成：结论如下。"
+        part_b_done = f"{part_b}\n[[GEMINI_CLI_DONE:{tid}]]"
+
+        def _state(reply_chunk: str) -> dict:
+            chunks = ["Prior answer", prompt_chunk, reply_chunk]
+            return {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": chunks,
+                "text": "\n".join(chunks),
+            }
+
+        # Grow to A, pause twice with unchanged text, grow to B, then emit DONE sentinel.
+        self.drv.poll_states["Reviewer"] = [
+            _state(part_a),
+            _state(part_a),
+            _state(part_a),
+            _state(part_b),
+            _state(part_b_done),
+        ]
+
+        runtime_state: dict = {}
+        for _ in range(4):
+            record = client.check_task_once(record, grace_seconds=0.0, runtime_state=runtime_state)
+            self.assertEqual(record["status"], "in_flight")
+
+        record = client.check_task_once(record, grace_seconds=0.0, runtime_state=runtime_state)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(record["channel"], "ax_sentinel")
+        self.assertEqual(record["reply"], part_b)
+
+
+class TestAXThinkingSummaryFilter(unittest.TestCase):
+    def test_thinking_summary_heading_detected_vs_user_bubble(self) -> None:
+        import gemini_ax
+
+        class StubCF:
+            ARR_TID = 42
+
+            def __init__(self, children_map: dict[int, list[int]]) -> None:
+                self.children_map = children_map
+
+            def CFGetTypeID(self, ref: int) -> int:
+                return self.ARR_TID
+
+            def CFArrayGetTypeID(self) -> int:
+                return self.ARR_TID
+
+            def CFArrayGetCount(self, arr: int) -> int:
+                return len(self.children_map.get(arr, []))
+
+            def CFArrayGetValueAtIndex(self, arr: int, idx: int) -> int:
+                return self.children_map[arr][idx]
+
+            def CFRelease(self, _ref: int) -> None:
+                pass
+
+        # Parent 100 (assistant turn): [10=AXHeading(thinking), 11=AXStaticText(body), 12=AXGroup(toolbar)]
+        # Parent 200 (user bubble):    [20=AXHeading(user message)]
+        bridge = gemini_ax.MacOSAXBridge.__new__(gemini_ax.MacOSAXBridge)
+        bridge.cf = StubCF({1000: [10, 11, 12], 2000: [20]})
+
+        attrs = {
+            (10, "AXParent"): 1000,
+            (20, "AXParent"): 2000,
+            (1000, "AXChildren"): 1000,
+            (2000, "AXChildren"): 2000,
+        }
+        strs = {
+            (10, "AXRole"): "AXHeading",
+            (11, "AXRole"): "AXStaticText",
+            (12, "AXRole"): "AXGroup",
+            (20, "AXRole"): "AXHeading",
+        }
+        bridge._copy_attr = lambda el, name: attrs.get((el, name), 0)  # type: ignore[method-assign]
+        bridge._get_str = lambda el, name: strs.get((el, name), "")  # type: ignore[method-assign]
+
+        self.assertTrue(bridge._is_thinking_summary_heading(10, ""))
+        self.assertFalse(bridge._is_thinking_summary_heading(10, "userMessage.expandButton"))
+        self.assertFalse(bridge._is_thinking_summary_heading(20, ""))
+
+
+class TestCreateChatRenamePolicy(unittest.TestCase):
+    """Renaming opens Gemini's inline editor and activates the app, so it is opt-in only."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.drv = FakeAXDriver()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_new_does_not_rename_by_default(self) -> None:
+        code, out, err = self._run_cli(["new", "--title", "鹈鹕测试", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        self.assertFalse(self.drv.created[0]["rename"])
+        res = json.loads(out)
+        self.assertEqual(res["renameStatus"], "auto_titled")
+        self.assertEqual(res["chat"], "鹈鹕测试（稳定）")
+        aliases = json.loads((self.state_dir / "aliases.json").read_text(encoding="utf-8"))
+        self.assertEqual(aliases["鹈鹕测试"], ["鹈鹕测试（稳定）"])
+
+    def test_create_waits_out_the_title_rewrite_window(self) -> None:
+        """Settling after two 1s reads recorded pre-rewrite titles; rewrites landed at 2.7s, 3.8s and 5.0s."""
+        code, _, err = self._run_cli(["new", "--title", "等待窗口", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        self.assertGreaterEqual(self.drv.title_settle_used or 0.0, gd.TITLE_REWRITE_SETTLE_SEC)
+
+    def test_async_create_does_not_block_on_the_reply(self) -> None:
+        """--create --no-wait builds an empty Task chat and submits the real message as turn one."""
+        code, out, err = self._run_cli(
+            ["ask", "--chat", "异步建聊", "--create", "--no-wait", "-m", "只回复收到", "--json"]
+        )
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        self.assertEqual(len(self.drv.prepared), 1)
+        self.assertEqual(self.drv.created, [])  # no throwaway seed turn
+        self.assertEqual(self.drv.submitted[-1][1].count("--- TASK ---"), 1)
+        self.assertIn("只回复收到", self.drv.submitted[-1][1])
+        self.assertEqual(json.loads(out)["chat"], "只回复收到（稳定）")
+
+    def test_new_rename_is_opt_in(self) -> None:
+        code, out, err = self._run_cli(["new", "--title", "鹈鹕测试", "--rename", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        self.assertTrue(self.drv.created[0]["rename"])
+        self.assertEqual(json.loads(out)["chat"], "鹈鹕测试")
+
+    def test_ask_create_uses_auto_title_by_default(self) -> None:
+        code, out, err = self._run_cli(
+            ["ask", "--chat", "自动标题会话", "--create", "--no-wait", "-m", "你好", "--json"]
+        )
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        # The chat is created empty and the real message becomes the first turn, so there is
+        # no throwaway seed prompt and no inline-editor rename.
+        self.assertEqual(self.drv.created, [])
+        self.assertFalse([c for c in self.drv.prepared if c.get("workspace")])
+        self.assertEqual(json.loads(out)["chat"], "你好（稳定）")
+        aliases = json.loads((self.state_dir / "aliases.json").read_text(encoding="utf-8"))
+        self.assertEqual(aliases["自动标题会话"], ["你好（稳定）"])
+
+    def test_alias_resolves_for_followup_ask(self) -> None:
+        code, _, err = self._run_cli(["new", "--title", "别名测试", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        # Later calls may address the chat by the originally requested title.
+        code, _, err = self._run_cli(["ask", "--chat", "别名测试", "--no-wait", "-m", "继续", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+
+
+class TestModelSwitch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.drv = FakeAXDriver()
+
+        def fake_press(_instance: object, direction: str) -> None:
+            cycle = self.drv.model_cycle
+            idx = cycle.index(self.drv.model)
+            step = 1 if direction == "next" else -1
+            self.drv.model = cycle[(idx + step) % len(cycle)]
+
+        self._patcher = patch.object(
+            gd.GeminiDesktopClient, "_press_model_menu", autospec=True, side_effect=fake_press
+        )
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _client(self) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=self.drv)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_parse_model_label(self) -> None:
+        import gemini_ax
+
+        self.assertEqual(gemini_ax.parse_model_label("Neon，选择模型"), "Neon")
+        self.assertEqual(gemini_ax.parse_model_label("Hydrogen, Choose model"), "Hydrogen")
+        self.assertEqual(gemini_ax.parse_model_label("Oxygen: select model"), "Oxygen")
+        self.assertIsNone(gemini_ax.parse_model_label(""))
+
+    def test_model_show(self) -> None:
+        code, out, _ = self._run_cli(["model", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        res = json.loads(out)
+        self.assertEqual(res["model"], "Hydrogen")
+        self.assertIsNone(res["defaultModel"])
+
+    def test_switch_model_cycles_until_match(self) -> None:
+        res = self._client().set_model("Oxygen")
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["from"], "Hydrogen")
+        self.assertEqual(res["model"], "Oxygen")
+        self.assertEqual(self.drv.model, "Oxygen")
+
+    def test_switch_model_not_found_restores_original(self) -> None:
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            self._client().set_model("Unobtainium")
+        self.assertEqual(ctx.exception.code, "model_not_found")
+        self.assertEqual(self.drv.model, "Hydrogen")
+
+    def test_set_default_persists_and_applies_before_ask(self) -> None:
+        code, out, _ = self._run_cli(["model", "Neon", "--set-default", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        res = json.loads(out)
+        self.assertEqual(res["model"], "Neon")
+        self.assertEqual(res["defaultModel"], "Neon")
+
+        # Another process drifts the model away; the next ask must restore the default first.
+        self.drv.model = "Hydrogen"
+        code, _, err = self._run_cli(["ask", "--chat", "Reviewer", "--no-wait", "-m", "hi", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        self.assertEqual(self.drv.model, "Neon")
+
+    def test_clear_default(self) -> None:
+        cfg = {"schemaVersion": 1, "defaultModel": "Neon"}
+        gd.atomic_write_json(self.state_dir / "config.json", cfg)
+        code, _, _ = self._run_cli(["model", "--clear-default", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        data = json.loads((self.state_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertIsNone(data["defaultModel"])
+
+
+class TestFocusGuard(unittest.TestCase):
+    """Gemini.app must never be left in the foreground after a CLI operation."""
+
+    def _run(self, front_sequence: list[int | None], hidden: bool = False):
+        drv = FakeAXDriver()
+        drv.hidden = hidden
+        activated: list[int] = []
+        seq = list(front_sequence)
+
+        def fake_front() -> int | None:
+            return seq.pop(0) if seq else None
+
+        with patch.object(gd, "_frontmost_app_pid", side_effect=fake_front), patch.object(
+            gd, "_activate_app", side_effect=activated.append
+        ):
+            with gd.focus_guard(drv, 4242):
+                pass
+        return activated, drv
+
+    def test_restores_previous_front_app_when_gemini_stolen(self) -> None:
+        activated, _ = self._run([111, 4242])
+        self.assertEqual(activated, [111])
+
+    def test_no_activation_when_front_app_unchanged(self) -> None:
+        activated, _ = self._run([111, 111])
+        self.assertEqual(activated, [])
+
+    def test_never_steals_from_gemini_when_it_was_already_front(self) -> None:
+        activated, _ = self._run([4242, 4242])
+        self.assertEqual(activated, [])
+
+    def test_hidden_gemini_is_hidden_again(self) -> None:
+        _, drv = self._run([111, 111], hidden=True)
+        self.assertTrue(drv.hidden)
+
+
+
+class TestModelSwitch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.drv = FakeAXDriver()
+
+        def fake_press(_instance: object, direction: str) -> None:
+            cycle = self.drv.model_cycle
+            idx = cycle.index(self.drv.model)
+            step = 1 if direction == "next" else -1
+            self.drv.model = cycle[(idx + step) % len(cycle)]
+
+        self._patcher = patch.object(
+            gd.GeminiDesktopClient, "_press_model_menu", autospec=True, side_effect=fake_press
+        )
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _client(self) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=self.drv)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
+            code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
+        return code, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_parse_model_label(self) -> None:
+        import gemini_ax
+
+        self.assertEqual(gemini_ax.parse_model_label("Neon，选择模型"), "Neon")
+        self.assertEqual(gemini_ax.parse_model_label("Hydrogen, Choose model"), "Hydrogen")
+        self.assertEqual(gemini_ax.parse_model_label("Oxygen: select model"), "Oxygen")
+        self.assertIsNone(gemini_ax.parse_model_label(""))
+
+    def test_model_show(self) -> None:
+        code, out, _ = self._run_cli(["model", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        res = json.loads(out)
+        self.assertEqual(res["model"], "Hydrogen")
+        self.assertIsNone(res["defaultModel"])
+
+    def test_switch_model_cycles_until_match(self) -> None:
+        res = self._client().set_model("Oxygen")
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["from"], "Hydrogen")
+        self.assertEqual(res["model"], "Oxygen")
+        self.assertEqual(self.drv.model, "Oxygen")
+
+    def test_switch_model_not_found_restores_original(self) -> None:
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            self._client().set_model("Unobtainium")
+        self.assertEqual(ctx.exception.code, "model_not_found")
+        self.assertEqual(self.drv.model, "Hydrogen")
+
+    def test_set_default_persists_and_applies_before_ask(self) -> None:
+        code, out, _ = self._run_cli(["model", "Neon", "--set-default", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        res = json.loads(out)
+        self.assertEqual(res["model"], "Neon")
+        self.assertEqual(res["defaultModel"], "Neon")
+
+        # Another process drifts the model away; the next ask must restore the default first.
+        self.drv.model = "Hydrogen"
+        code, _, err = self._run_cli(["ask", "--chat", "Reviewer", "--no-wait", "-m", "hi", "--json"])
+        self.assertEqual(code, gd.EXIT_OK, msg=err)
+        self.assertEqual(self.drv.model, "Neon")
+
+    def test_clear_default(self) -> None:
+        cfg = {"schemaVersion": 1, "defaultModel": "Neon"}
+        gd.atomic_write_json(self.state_dir / "config.json", cfg)
+        code, _, _ = self._run_cli(["model", "--clear-default", "--json"])
+        self.assertEqual(code, gd.EXIT_OK)
+        data = json.loads((self.state_dir / "config.json").read_text(encoding="utf-8"))
+        self.assertIsNone(data["defaultModel"])
+
+
+class TestFocusGuard(unittest.TestCase):
+    """Gemini.app must never be left in the foreground after a CLI operation."""
+
+    def _run(self, front_sequence: list[int | None], hidden: bool = False):
+        drv = FakeAXDriver()
+        drv.hidden = hidden
+        activated: list[int] = []
+        seq = list(front_sequence)
+
+        def fake_front() -> int | None:
+            return seq.pop(0) if seq else None
+
+        with patch.object(gd, "_frontmost_app_pid", side_effect=fake_front), patch.object(
+            gd, "_activate_app", side_effect=activated.append
+        ):
+            with gd.focus_guard(drv, 4242):
+                pass
+        return activated, drv
+
+    def test_restores_previous_front_app_when_gemini_stolen(self) -> None:
+        activated, _ = self._run([111, 4242])
+        self.assertEqual(activated, [111])
+
+    def test_no_activation_when_front_app_unchanged(self) -> None:
+        activated, _ = self._run([111, 111])
+        self.assertEqual(activated, [])
+
+    def test_never_steals_from_gemini_when_it_was_already_front(self) -> None:
+        activated, _ = self._run([4242, 4242])
+        self.assertEqual(activated, [])
+
+    def test_hidden_gemini_is_hidden_again(self) -> None:
+        _, drv = self._run([111, 111], hidden=True)
+        self.assertTrue(drv.hidden)
+
+
+if __name__ == "__main__":
+    unittest.main()

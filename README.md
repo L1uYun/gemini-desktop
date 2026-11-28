@@ -1,0 +1,168 @@
+# gemini-desktop
+
+用命令行驱动 macOS 上的 **Google Gemini 桌面端**（`/Applications/Gemini.app`）。
+
+零第三方依赖（Python 3.9+ 标准库），走系统原生辅助功能（`AXUIElement`）注入和读取，
+**不激活应用、不移动鼠标、不占用剪贴板**——你在别的窗口干活，Gemini 在后台跑任务。
+
+适合把桌面版 Gemini 当成一个可以随时调用的「二脑」：脚本、Claude Code、Codex
+或任何本地 Agent 都能像调普通命令行工具一样让它审代码、读文档、出方案。
+
+## 它能做什么
+
+```bash
+# 让 Gemini 审一份方案，结果落盘
+gemini-desktop ask --chat "方案审阅" --create -f /abs/path/to/spec.md --out /abs/path/to/reply.md
+
+# 长任务丢后台，立刻拿到 taskId
+TID=$(gemini-desktop ask --chat "方案审阅" --no-wait -m "逐个函数检查边界条件")
+gemini-desktop poll "$TID" --wait --timeout 600
+
+# 看边栏有哪些对话、Gemini 挂了哪些工作区
+gemini-desktop chats
+gemini-desktop folders
+
+# 排查为什么调不通
+gemini-desktop doctor --json
+```
+
+支持普通文本和 Markdown 代码块（Gemini 会把代码块渲染成 `code-widget-*` 气泡，CLI 会一并取回），
+中英文界面都可以。
+
+## 安装
+
+```bash
+git clone https://github.com/L1uYun/gemini-desktop.git
+cd gemini-desktop
+bash scripts/install.sh
+```
+
+脚本把 `bin/gemini-desktop` 软链到 `~/.local/bin/`（可用 `--bin-dir` 改），不复制源码，
+`git pull` 之后立即生效。
+
+### 前置条件
+
+1. `/Applications/Gemini.app` 已安装并在运行，屏幕未锁定。
+   （macOS 锁屏期间系统会挂起辅助功能访问，CLI 会返回 `screen_locked`。）
+2. **系统设置 → 隐私与安全性 → 辅助功能** 里授权你调用它的终端应用。
+   若从无终端环境运行，授权 `gemini-desktop doctor` 输出的 `tccPython` 那一项。
+3. 想把本地目录挂给 Gemini 读（`--workspace`），需要先在 Gemini 的「文件夹」菜单里
+   打开/收藏过该目录一次，用 `gemini-desktop folders` 可以核对。
+
+## 命令一览
+
+| 命令 | 用途 |
+| --- | --- |
+| `doctor` | 检查权限、锁屏、Gemini 是否就绪 |
+| `chats [--all]` | 列边栏对话；`--all` 额外扫菜单栏的完整历史（慢） |
+| `folders` | 列 Gemini 里已收藏的文件夹 |
+| `new --title X [--workspace D]` | 新建 Task 对话 |
+| `open --chat X` | 切到指定对话 |
+| `read [--chat X]` | 读对话正文、忙碌状态、确认卡片 |
+| `ask --chat X ...` | 提问，默认等到回复；`--no-wait` 只返回 taskId |
+| `poll <taskId> [--wait]` | 查任务状态或阻塞等结果 |
+| `tasks [--limit N]` | 列本机近期任务记录 |
+| `model [名字] [--set-default]` | 查看/切换模型，可持久化为默认 |
+
+`ask` 的提示词可以用 `-m "文本"`、`-f /abs/path/file.md` 或 `--stdin` 传入，三选一。
+脚本和 Agent 读取输出时**一律加 `--json`**。
+
+## 退出码
+
+| 码 | 含义 | 怎么办 |
+| --- | --- | --- |
+| `0` | 成功（拿到回复，或异步提交成功） | 读 `reply` 或 `taskId` |
+| `1` | 等待超时 | **不要重发**，用 `poll <taskId> --wait` 续接。若结果里带 `lastLookupError`，说明是找不到对话，不是生成慢 |
+| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题 |
+| `3` | Gemini 弹了人工确认卡或澄清提问卡 | 在 Gemini 里选完提交，再 `poll <taskId> --wait` 接回结果；或一开始加 `--wait-attention` |
+| `4` | 目标对话正在生成 | 只有加 `--fail-if-busy` 时才立即返回；默认会先等最多 60 秒 |
+
+## 关键机制
+
+### 永不抢前台
+
+所有操作走辅助功能接口，不调 `activate`、不动鼠标。内置的 `focus_guard` 是兜底：
+操作前后记录前台应用和窗口隐藏状态，万一某次操作让 Gemini 露头，会立刻切回去，
+原本隐藏的窗口继续保持隐藏。
+
+实测：一次完整的「新建对话 → 发消息 → 等回复并取回」流程，
+以 5ms 间隔采样 2314 次前台应用，Gemini 成为前台 **0 次**；窗口叠放顺序同样 0 次变化。
+
+### 对话寻址
+
+Gemini 会自动给对话起标题，并在回复完成后**再改写一次**（`延迟复测五号` → `Fifth Retest Delay Scheduling`）。
+所以标题不能当作稳定标识：
+
+- CLI 把**每一个观察到的标题**都记进 `<state-dir>/aliases.json`，寻址时最近的实际标题优先，
+  请求标题最后兜底；
+- 排在前面的候选走快速路径，只有最后一个候选才允许全量扫描侧边栏；
+- 对话被改名后彻底找不到时，会核对「侧边栏最新对话的正文里有没有本任务的 id」，
+  确认是目标才采纳，避免认错对话；
+- 侧边栏长标题会被省略号截断，只有整批里唯一命中时才采用前缀匹配。
+
+`new` 和 `ask --create` **默认不重命名**——Gemini 的重命名会弹出内联编辑器并抢键盘焦点。
+需要固定标题时显式加 `--rename`，接受约 1 秒的前台激活。
+
+### 完成判定
+
+提示词会被包装成带哨兵的结构：开始标记是完整拼接的，完成标记则要求模型自己把两段拼起来输出，
+所以**提示词回显永远不会被误判成完成**。
+
+- 回复里出现本任务的完成哨兵且对话不忙 → 当轮立即完成（`ax_sentinel`）；
+- 模型漏输出哨兵时退化为内容稳定判定：文本内容和长度都必须不变，且稳定 12 秒
+  （页面有拷贝按钮）或 25 秒（没有拷贝按钮）；`--raw` 模式为 4 秒 / 10 秒。
+  门槛设这么高是因为多步任务中途的停顿不能被当成完成。
+
+### 两种回执通道
+
+- `--reply-mode ax`（默认）：Gemini 直接在聊天里回答，CLI 从界面提取。不需要任何目录授权。
+- `--reply-mode auto` / `outbox`：允许或要求 Gemini 往 `<state-dir>/outbox/<taskId>.json`
+  写结构化回执。只有该目录已在对应对话里被加成 Connected Folder 才会生效，
+  否则自动回退到界面提取。
+
+### 并发
+
+只在真正读写 Gemini 界面的瞬间持有 `.gemini_ui.lock`，等待生成期间不占锁。
+配置文件、别名表、任务记录都走文件锁保护的原子读改写，慢进程不会覆盖别人已写入的结果。
+
+## 环境变量
+
+- `GEMINI_DESKTOP_STATE_DIR` — 状态、锁、回执、配置目录，默认 `~/.local/share/gemini-desktop`
+- `GEMINI_DESKTOP_PYTHON` — 覆盖执行所用的 Python 解释器
+
+## 默认模型
+
+```bash
+gemini-desktop model Neon --set-default   # 切到 Neon 并记住
+gemini-desktop model --clear-default      # 取消约束
+```
+
+设置之后每次 `ask` 会在派发前自动把 Gemini 对齐到该模型。切换走「编辑 → 下一个/上一个模型」
+菜单，需要一次性授权「自动化」；找不到目标模型会切回原模型并报 `model_not_found`。
+
+## 性能
+
+在一台有 776 个历史对话的账号上实测：
+
+| 操作 | 耗时 |
+| --- | --- |
+| `read --chat` | 0.16s |
+| `ask --create --no-wait` | 2.9s |
+| `ask`（已有对话，同步等到回复） | 15–18s（其中任务本身 12–15s） |
+| `chats`（最近 100 条） | 0.57s |
+| `chats --all`（全量 776 条） | 约 15s |
+
+## 开发
+
+```bash
+./scripts/check.sh    # 29 项离线单测，不碰真实 Gemini
+```
+
+仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。
+
+## 来源与许可
+
+派生自 [`xsj0413abc-ui/t3-gemini-bridge`](https://github.com/xsj0413abc-ui/t3-gemini-bridge)（MIT License），
+剥离了其中的 T3 Code 绑定、1 对 1 配对表和强制后台守护进程，改为通用的单次调用模型。
+
+本项目同样以 MIT License 发布，见 [LICENSE](LICENSE)。

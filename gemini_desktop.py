@@ -1,0 +1,2100 @@
+#!/usr/bin/env python3
+"""Standalone macOS CLI driver for Google Gemini Desktop (Gemini.app).
+
+Zero external dependencies (Python 3.9+ standard library only).
+Derived from xsj0413abc-ui/t3-gemini-bridge (MIT License), decoupled from T3 Code
+so any shell script or coding agent can drive Gemini.app Task conversations directly.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import secrets
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from typing import Any, Iterator
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import gemini_ax  # noqa: E402
+
+
+DEFAULT_STATE_DIR = Path.home() / ".local/share/gemini-desktop"
+
+TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+SENTINEL_START_PREFIX = "[[GEMINI_CLI_START:"
+SENTINEL_DONE_PREFIX = "[[GEMINI_CLI_DONE:"
+SENTINEL_SUFFIX = "]]"
+
+# Measured delays before Gemini rewrites an auto-generated chat title were 3.8s and 5.0s
+# after the first title appeared; settling any sooner can record a title that is about to
+# change and poison the alias map used for later addressing.
+TITLE_REWRITE_SETTLE_SEC = 6.0
+
+# Non-sentinel stability thresholds to avoid false completions during multi-step pauses.
+NO_SENTINEL_STABLE_SEC_WITH_COPY = 12.0
+NO_SENTINEL_STABLE_SEC_NO_COPY = 25.0
+RAW_STABLE_SEC_WITH_COPY = 4.0
+RAW_STABLE_SEC_NO_COPY = 10.0
+
+DEFAULT_MAX_MESSAGE_BYTES = 131072
+DEFAULT_MAX_MESSAGE_LINES = 2000
+DEFAULT_MAX_RECEIPT_BYTES = 262144
+
+EXIT_OK = 0
+EXIT_TIMEOUT = 1
+EXIT_ERROR = 2
+EXIT_NEEDS_ATTENTION = 3
+EXIT_BUSY = 4
+
+_UI_NOISE_EXACT = frozenset({
+    "Gemini said",
+    "Gemini 说",
+    "Show thinking",
+    "显示思路",
+    "Hide thinking",
+    "隐藏思路",
+    "Thinking",
+    "正在思考",
+    "Sources",
+    "来源",
+    "Sources and related content",
+    "来源和相关内容",
+    "Good response",
+    "Bad response",
+    "Share & export",
+    "More",
+    "Modify response",
+    "Drafts",
+    "Regenerate draft",
+    "Listen",
+    "朗读",
+    "好回答",
+    "不好",
+    "分享和导出",
+    "修改回答",
+    "重新生成草稿",
+})
+
+
+class GeminiCLIError(Exception):
+    def __init__(self, code: str, message: str | None = None, exit_code: int = EXIT_ERROR) -> None:
+        super().__init__(message or code)
+        self.code = code
+        self.message = message or code
+        self.exit_code = exit_code
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def make_task_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return f"{stamp}-{secrets.token_hex(3)}"
+
+
+def fsync_dir(path: Path) -> None:
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+_MACOS_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
+
+
+def no_symlink(path: Path) -> None:
+    cur = Path(path.anchor) if path.is_absolute() else Path(".")
+    for part in path.parts[1 if path.is_absolute() else 0 :]:
+        cur = cur / part
+        if cur.is_symlink():
+            if sys.platform == "darwin" and str(cur) in _MACOS_SYSTEM_SYMLINKS:
+                continue
+            raise GeminiCLIError("symlink_rejected", f"Refusing symlink path: {cur}")
+
+
+def read_regular_bytes(path: Path, limit: int) -> bytes:
+    no_symlink(path.parent)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st1 = os.fstat(fd)
+        if not stat.S_ISREG(st1.st_mode) or st1.st_nlink != 1 or st1.st_size > limit:
+            raise GeminiCLIError("invalid_file", f"File rejected (not regular/single-link or exceeds {limit}B): {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise GeminiCLIError("file_too_large", f"File exceeds {limit}B: {path}")
+            chunks.append(chunk)
+        st2 = os.fstat(fd)
+        if (st1.st_size, st1.st_mtime_ns) != (st2.st_size, st2.st_mtime_ns):
+            raise GeminiCLIError("file_changed_during_read", f"File modified while reading: {path}")
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def decode_strict_json(raw: bytes | str) -> Any:
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+
+    def _no_dups(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise GeminiCLIError("duplicate_json_key", f"Duplicate JSON key: {k}")
+            out[k] = v
+        return out
+
+    def _no_const(tok: str) -> Any:
+        raise GeminiCLIError("invalid_json_constant", f"Unsupported JSON constant: {tok}")
+
+    try:
+        return json.loads(text, object_pairs_hook=_no_dups, parse_constant=_no_const)
+    except GeminiCLIError:
+        raise
+    except Exception as exc:
+        raise GeminiCLIError("invalid_json", f"Invalid JSON: {exc}") from None
+
+
+def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
+    no_symlink(path.parent)
+    if path.is_symlink():
+        raise GeminiCLIError("symlink_rejected", f"Refusing to overwrite symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, mode)
+    try:
+        os.write(fd, payload)
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+    fsync_dir(path.parent)
+
+
+def atomic_write_json(path: Path, value: Any) -> None:
+    payload = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    atomic_write_bytes(path, payload, mode=0o600)
+
+
+@contextmanager
+def file_lock(path: Path, nonblocking: bool = False) -> Iterator[None]:
+    no_symlink(path.parent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0))
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for tok in re.split(r"[^0-9]+", version_str):
+        if tok:
+            parts.append(int(tok))
+    return tuple(parts)
+
+
+def _discover_framework_python_apps(base_glob_parent: Path) -> list[Path]:
+    if not base_glob_parent.is_dir():
+        return []
+    cur_ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+    matches = list(base_glob_parent.glob("*/Resources/Python.app/Contents/MacOS/Python"))
+    matches.sort(
+        key=lambda p: (
+            p.parents[4].name == cur_ver if len(p.parents) > 4 else False,
+            _parse_version_tuple(p.parents[4].name) if len(p.parents) > 4 else (),
+            str(p),
+        ),
+        reverse=True,
+    )
+    return matches
+
+
+def resolve_tcc_python() -> str:
+    """Resolve a dedicated single-link Python executable to avoid macOS TCC shim misattribution."""
+    candidates: list[Path] = [
+        Path(sys.base_prefix) / "Resources/Python.app/Contents/MacOS/Python",
+    ]
+    for fw_versions in (
+        Path("/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions"),
+        Path("/Library/Frameworks/Python.framework/Versions"),
+        Path("/opt/homebrew/Frameworks/Python.framework/Versions"),
+        Path("/usr/local/Frameworks/Python.framework/Versions"),
+    ):
+        candidates.extend(_discover_framework_python_apps(fw_versions))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        s = str(cand)
+        if s in seen:
+            continue
+        seen.add(s)
+        try:
+            if cand.is_file() and os.access(s, os.X_OK) and cand.stat().st_nlink == 1:
+                return s
+        except OSError:
+            continue
+
+    exe = os.path.realpath(sys.executable)
+    try:
+        if os.access(exe, os.X_OK) and os.stat(exe).st_nlink == 1:
+            return exe
+    except OSError:
+        pass
+    return shutil.which("python3") or "/usr/bin/python3"
+
+
+def build_framed_prompt(
+    task_id: str,
+    message: str,
+    outbox_path: Path,
+    reply_mode: str = "ax",
+    title_hint: str = "",
+) -> str:
+    """Wrap prompt with split-literal sentinels so prompt echoes never trigger completion.
+
+    title_hint becomes the first line, which is what Gemini derives an auto-generated chat
+    title from; without it a freshly created chat gets named after the sentinel line.
+    """
+    start_tag = f"{SENTINEL_START_PREFIX}{task_id}{SENTINEL_SUFFIX}"
+    done_concat_hint = (
+        f"end with a standalone line formed by concatenating "
+        f"\"{SENTINEL_DONE_PREFIX}\" and \"{task_id}{SENTINEL_SUFFIX}\" "
+        f"with no spaces or quotes between them."
+    )
+    outbox_hint = (
+        f"atomically write `{outbox_path}` with JSON containing only "
+        f"`{{\"taskId\": \"{task_id}\", \"message\": \"<full summary and absolute paths>\"}}`"
+    )
+
+    if reply_mode == "ax":
+        instruction = (
+            f"When finished, reply directly in this chat and {done_concat_hint}\n"
+        )
+    elif reply_mode == "outbox":
+        instruction = (
+            f"When finished, report results by writing a structured receipt: {outbox_hint} "
+            f"(if `{outbox_path.parent}` is not yet a Connected Folder in this chat, reply in chat and {done_concat_hint}).\n"
+        )
+    else:
+        instruction = (
+            f"When finished, report results (no manual confirmation needed):\n"
+            f"- If `{outbox_path.parent}` is a Connected Folder in this chat, {outbox_hint};\n"
+            f"- Otherwise reply directly in this chat and {done_concat_hint}\n"
+        )
+
+    return (
+        f"{title_hint.strip()}\n\n" if title_hint.strip() else ""
+    ) + (
+        f"{start_tag}\n"
+        f"[CLI Auto-Dispatch] taskId={task_id}\n"
+        f"{instruction}"
+        f"--- TASK ---\n"
+        f"{message.rstrip()}\n"
+    )
+
+
+def clip_to_limits(text: str, max_bytes: int, max_lines: int) -> str:
+    lines = text.splitlines()
+    notice = "\n\n[Note: Reply truncated to fit CLI size limits; inspect Gemini.app for the full response.]"
+    notice_bytes = len(notice.encode("utf-8"))
+    clipped = False
+
+    if len(lines) > max_lines:
+        lines = lines[: max(1, max_lines - 3)]
+        clipped = True
+    out = "\n".join(lines).strip()
+    target_bytes = max_bytes - (notice_bytes if clipped else 0)
+    encoded = out.encode("utf-8")
+    if len(encoded) > target_bytes:
+        clipped = True
+        budget = max(256, max_bytes - notice_bytes)
+        out = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    if clipped:
+        out = out + notice
+    return out
+
+
+def extract_gemini_reply(
+    poll_text: str,
+    task_id: str,
+    *,
+    baseline_text: str = "",
+    baseline_chunks: list[str] | None = None,
+    current_chunks: list[str] | None = None,
+    raw_mode: bool = False,
+    sent_message: str = "",
+    max_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+    max_lines: int = DEFAULT_MAX_MESSAGE_LINES,
+) -> tuple[bool, str]:
+    """Extract only Gemini's new reply for task_id, ignoring prior turns, prompt echoes, and UI chrome."""
+    start_marker = f"{SENTINEL_START_PREFIX}{task_id}{SENTINEL_SUFFIX}"
+    done_marker = f"{SENTINEL_DONE_PREFIX}{task_id}{SENTINEL_SUFFIX}"
+    any_done_re = re.compile(r"\[\[(?:GEMINI_CLI|T3_BRIDGE)_DONE:[^\]]+\]\]")
+
+    if current_chunks is not None:
+        chunks = [c for c in current_chunks if c and c.strip()]
+        base = [c for c in (baseline_chunks or []) if c and c.strip()]
+
+        last_start_idx = -1
+        if not raw_mode:
+            for idx, ch in enumerate(chunks):
+                if start_marker in ch:
+                    last_start_idx = idx
+        cut_idx = (last_start_idx + 1) if last_start_idx != -1 else 0
+
+        if not raw_mode:
+            for idx, ch in enumerate(chunks):
+                for m in any_done_re.finditer(ch):
+                    if m.group(0) != done_marker:
+                        cut_idx = max(cut_idx, idx + 1)
+
+        baseline_already_passed = (
+            bool(base)
+            and last_start_idx != -1
+            and base[-1] in chunks[:last_start_idx]
+        )
+        if base and not baseline_already_passed:
+            if last_start_idx == -1:
+                max_k = min(len(base), len(chunks))
+                matched_prefix = 0
+                for k in range(max_k, 0, -1):
+                    if chunks[:k] == base[-k:]:
+                        matched_prefix = k
+                        break
+                if matched_prefix > 0:
+                    cut_idx = max(cut_idx, matched_prefix)
+                else:
+                    for anchor in reversed(base[-8:]):
+                        if len(anchor) < 6:
+                            continue
+                        for idx in range(len(chunks) - 1, -1, -1):
+                            if chunks[idx] == anchor:
+                                cut_idx = max(cut_idx, idx + 1)
+                                break
+                        if cut_idx > 0:
+                            break
+            else:
+                after_start = chunks[last_start_idx + 1 :]
+                for anchor in reversed(base[-6:]):
+                    if len(anchor) < 6:
+                        continue
+                    for off in range(len(after_start) - 1, -1, -1):
+                        if after_start[off] == anchor:
+                            cut_idx = max(cut_idx, last_start_idx + 1 + off + 1)
+                            break
+                    if cut_idx > last_start_idx + 1:
+                        break
+
+        tail_chunks = chunks[cut_idx:]
+
+        # In raw mode (no start sentinel), strip leading echoed user prompt bubble if present
+        if raw_mode and sent_message and tail_chunks:
+            sent_norm = sent_message.strip()
+            if tail_chunks[0].strip() == sent_norm:
+                tail_chunks = tail_chunks[1:]
+            else:
+                sent_lines = [ln.strip() for ln in sent_norm.splitlines() if ln.strip()]
+                if sent_lines and len(tail_chunks) >= len(sent_lines):
+                    if [c.strip() for c in tail_chunks[: len(sent_lines)]] == sent_lines:
+                        tail_chunks = tail_chunks[len(sent_lines) :]
+
+        raw_reply = "\n".join(tail_chunks)
+    else:
+        raw_reply = poll_text or ""
+        if not raw_mode and start_marker in raw_reply:
+            after = raw_reply.rsplit(start_marker, 1)[1]
+            if "--- TASK ---" in after:
+                after = after.split("--- TASK ---", 1)[1]
+            raw_reply = after
+        elif baseline_text and raw_reply.startswith(baseline_text):
+            raw_reply = raw_reply[len(baseline_text) :]
+        if raw_mode and sent_message:
+            sent_norm = sent_message.strip()
+            if raw_reply.strip().startswith(sent_norm):
+                raw_reply = raw_reply.strip()[len(sent_norm) :].lstrip()
+
+    has_sentinel = (not raw_mode) and (done_marker in raw_reply)
+
+    cleaned_lines: list[str] = []
+    skip_prompt_echo = False
+    for line in raw_reply.splitlines():
+        s = line.strip()
+        if not raw_mode and start_marker in s:
+            skip_prompt_echo = True
+            continue
+        if skip_prompt_echo:
+            if "--- TASK ---" in s:
+                skip_prompt_echo = False
+            continue
+        if not raw_mode:
+            if s == done_marker:
+                continue
+            if done_marker in s:
+                s = s.replace(done_marker, "").strip()
+                if not s:
+                    continue
+                line = s
+        if s in _UI_NOISE_EXACT or s in gemini_ax.CHROME_TEXTS:
+            continue
+        cleaned_lines.append(line)
+
+    cleaned = "\n".join(cleaned_lines).strip()
+    if not cleaned:
+        return has_sentinel, ""
+    return has_sentinel, clip_to_limits(cleaned, max_bytes=max_bytes, max_lines=max_lines)
+
+
+class GeminiDesktopClient:
+    """High-level standalone client around gemini_ax.MacOSAXBridge."""
+
+    def __init__(
+        self,
+        state_dir: Path | str = DEFAULT_STATE_DIR,
+        ax_driver: Any = None,
+    ) -> None:
+        self.state_dir = Path(state_dir).expanduser()
+        self._ax_driver = ax_driver
+
+    def setup(self) -> None:
+        os.umask(0o077)
+        no_symlink(self.state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.state_dir, 0o700)
+        for sub in ("tasks", "outbox", "done"):
+            d = self.state_dir / sub
+            no_symlink(d)
+            d.mkdir(parents=True, exist_ok=True)
+            os.chmod(d, 0o700)
+
+    def ax(self) -> Any:
+        if self._ax_driver is not None:
+            return self._ax_driver
+        if sys.platform != "darwin":
+            raise GeminiCLIError("unsupported_platform", "Gemini.app automation requires macOS.")
+        return gemini_ax.MacOSAXBridge.get_instance()
+
+    def probes(self) -> dict[str, Any]:
+        if self._ax_driver is not None and hasattr(self._ax_driver, "probes"):
+            return dict(self._ax_driver.probes())
+        pid = gemini_ax.find_gemini_pid()
+        return {
+            "platform": sys.platform,
+            "axTrusted": gemini_ax.is_ax_trusted(),
+            "screenLocked": gemini_ax.is_screen_locked(),
+            "geminiRunning": pid is not None,
+            "geminiPid": pid,
+        }
+
+    def require_ready_gui(self) -> tuple[Any, int]:
+        p = self.probes()
+        if not p.get("axTrusted"):
+            raise GeminiCLIError(
+                "ax_not_trusted",
+                "macOS Accessibility permission is not granted to this process. "
+                "Enable your terminal app (or resolved TCC Python) in System Settings -> Privacy & Security -> Accessibility.",
+            )
+        if p.get("screenLocked"):
+            raise GeminiCLIError("screen_locked", "macOS screen is locked; GUI automation is paused.")
+        pid = p.get("geminiPid")
+        if not p.get("geminiRunning") or not pid:
+            raise GeminiCLIError("gemini_not_running", "Gemini.app is not running. Launch /Applications/Gemini.app first.")
+        return self.ax(), int(pid)
+
+    def ui_lock(self) -> Any:
+        return file_lock(self.state_dir / ".gemini_ui.lock")
+
+    @contextmanager
+    def ui_guard(self, drv: Any, pid: int) -> Iterator[None]:
+        """Serialize Gemini UI access and guarantee the app never ends up in the foreground."""
+        with focus_guard(drv, pid):
+            with self.ui_lock():
+                yield
+
+    def config(self) -> dict[str, Any]:
+        path = self.state_dir / "config.json"
+        if not path.exists():
+            return {"schemaVersion": 1, "defaultModel": None}
+        try:
+            data = decode_strict_json(read_regular_bytes(path, 65536))
+        except (GeminiCLIError, OSError):
+            return {"schemaVersion": 1, "defaultModel": None}
+        if not isinstance(data, dict):
+            return {"schemaVersion": 1, "defaultModel": None}
+        data.setdefault("schemaVersion", 1)
+        data.setdefault("defaultModel", None)
+        return data
+
+    def save_config(self, cfg: dict[str, Any]) -> None:
+        with file_lock(self.state_dir / ".config.lock"):
+            atomic_write_json(self.state_dir / "config.json", cfg)
+
+    def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Atomically read-modify-write config.json under a cross-process file lock."""
+        with file_lock(self.state_dir / ".config.lock"):
+            cfg = self.config()
+            cfg.update(updates)
+            atomic_write_json(self.state_dir / "config.json", cfg)
+            return cfg
+
+    def aliases(self) -> dict[str, list[str]]:
+        path = self.state_dir / "aliases.json"
+        if not path.exists():
+            return {}
+        try:
+            data = decode_strict_json(read_regular_bytes(path, 262144))
+        except (GeminiCLIError, OSError):
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, list[str]] = {}
+        for k, v in data.items():
+            if not isinstance(k, str):
+                continue
+            if isinstance(v, str):
+                out[k] = [v]
+            elif isinstance(v, list):
+                picks = [x for x in v if isinstance(x, str) and x]
+                if picks:
+                    out[k] = picks
+        return out
+
+    def save_alias(self, requested: str, actual: str) -> None:
+        """Remember a title Gemini assigned to a chat.
+
+        Gemini rewrites an auto title more than once (a sentinel-derived first title, then a
+        clean summary after the reply), so a single mapping goes stale; every observed title
+        is kept and tried in turn when addressing the chat.
+        """
+        if not requested or not actual or requested == actual:
+            return
+        with file_lock(self.state_dir / ".aliases.lock"):
+            data = self.aliases()
+            cur = data.get(requested, [])
+            if actual in cur:
+                return
+            cur.append(actual)
+            data[requested] = cur[-6:]
+            atomic_write_json(self.state_dir / "aliases.json", data)
+
+    def resolve_chat_titles(self, title: str) -> list[str]:
+        """All titles worth trying for one chat: most recently observed actual titles first, requested title last."""
+        mapped = self.aliases().get(title, [])
+        ordered = [*reversed(mapped), title]
+        seen: set[str] = set()
+        return [t for t in ordered if t and not (t in seen or seen.add(t))]
+
+    def resolve_chat_title(self, title: str) -> str:
+        titles = self.resolve_chat_titles(title)
+        return titles[0] if titles else title
+
+    def current_model(self) -> str:
+        drv, pid = self.require_ready_gui()
+        with self.ui_guard(drv, pid):
+            name = drv.get_selected_model(pid)
+        if not name:
+            raise GeminiCLIError("model_unavailable", "Could not read the current model from Gemini.app.")
+        return name
+
+    def _press_model_menu(self, direction: str) -> None:
+        """Press Edit -> Next/Previous Model through System Events (direct AXPress on the menu item hangs)."""
+        if direction == "prev":
+            pairs = (("编辑", "上一个模型"), ("Edit", "Previous Model"))
+        else:
+            pairs = (("编辑", "下一个模型"), ("Edit", "Next Model"))
+        drv, pid = self.require_ready_gui()
+        with focus_guard(drv, pid):
+            self._press_model_menu_unlocked(pairs)
+
+    def _press_model_menu_unlocked(self, pairs: tuple[tuple[str, str], ...]) -> None:
+        last_err = ""
+        for menubar, item in pairs:
+            script = (
+                f'tell application "System Events" to tell process "Gemini" to '
+                f'click menu item "{item}" of menu 1 of menu bar item "{menubar}" of menu bar 1'
+            )
+            try:
+                proc = subprocess.run(
+                    ["/usr/bin/osascript", "-e", script],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                last_err = str(exc)
+                continue
+            if proc.returncode == 0:
+                return
+            last_err = (proc.stderr or proc.stdout or "").strip()
+            if "not authorized" in last_err.lower() or "not allowed" in last_err.lower():
+                raise GeminiCLIError(
+                    "automation_permission_denied",
+                    "System Events automation is not authorized. Grant Automation/Accessibility access to your "
+                    "terminal app in System Settings -> Privacy & Security -> Automation.",
+                )
+        raise GeminiCLIError("model_menu_unavailable", f"Could not press the model menu item: {last_err}")
+
+    def _cycle_model_to(self, target: str, *, direction: str = "next", max_steps: int = 8) -> tuple[str, int]:
+        target_l = target.strip().lower()
+        seen: list[str] = []
+        for step in range(max_steps):
+            self._press_model_menu(direction)
+            time.sleep(0.35)
+            name = self.current_model()
+            if name.lower() == target_l:
+                return name, step + 1
+            if seen and name == seen[-1]:
+                continue
+            seen.append(name)
+        raise GeminiCLIError(
+            "model_not_found",
+            f"Model '{target}' not reachable after {max_steps} steps; saw: {', '.join(seen) or '(none)'}.",
+        )
+
+    def set_model(self, target: str, *, direction: str = "next") -> dict[str, Any]:
+        current = self.current_model()
+        if current.lower() == target.strip().lower():
+            return {"ok": True, "changed": False, "model": current}
+        try:
+            name, steps = self._cycle_model_to(target, direction=direction)
+        except GeminiCLIError as exc:
+            if exc.code == "model_not_found":
+                try:
+                    self._cycle_model_to(current, direction="next")
+                except GeminiCLIError:
+                    pass
+            raise
+        return {"ok": True, "changed": True, "from": current, "model": name, "steps": steps}
+
+    def apply_default_model(self) -> dict[str, Any] | None:
+        default_model = self.config().get("defaultModel")
+        if not isinstance(default_model, str) or not default_model.strip():
+            return None
+        try:
+            current = self.current_model()
+        except GeminiCLIError as exc:
+            # The selector is hidden while a clarifying/confirmation card is showing;
+            # that is reported separately, so don't fail dispatch on the model check.
+            if exc.code == "model_unavailable":
+                return None
+            raise
+        if current.lower() == default_model.strip().lower():
+            return None
+        return self.set_model(default_model)
+
+    def task_file(self, task_id: str) -> Path:
+        if not TASK_ID_RE.fullmatch(task_id):
+            raise GeminiCLIError("invalid_task_id", f"Invalid task ID: {task_id}")
+        return self.state_dir / "tasks" / f"{task_id}.json"
+
+    def outbox_file(self, task_id: str) -> Path:
+        if not TASK_ID_RE.fullmatch(task_id):
+            raise GeminiCLIError("invalid_task_id", f"Invalid task ID: {task_id}")
+        return self.state_dir / "outbox" / f"{task_id}.json"
+
+    def _task_lock(self, task_id: str) -> Any:
+        self.task_file(task_id)
+        return file_lock(self.state_dir / "tasks" / f".{task_id}.lock")
+
+    def update_task(
+        self,
+        task_id: str,
+        updates: dict[str, Any],
+        *,
+        base_record: dict[str, Any] | None = None,
+        preserve_completed: bool = True,
+    ) -> dict[str, Any]:
+        """Atomically read-modify-write a task record under a per-task cross-process lock."""
+        path = self.task_file(task_id)
+        with self._task_lock(task_id):
+            current: dict[str, Any] = {}
+            if path.exists():
+                try:
+                    loaded = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+                    if isinstance(loaded, dict) and loaded.get("taskId") == task_id:
+                        current = loaded
+                except (GeminiCLIError, OSError):
+                    current = {}
+            if not current and base_record is not None:
+                current = dict(base_record)
+            if (
+                preserve_completed
+                and current.get("status") == "completed"
+                and current.get("reply") is not None
+                and updates.get("status") != "completed"
+            ):
+                return current
+            current.update(updates)
+            atomic_write_json(path, current)
+            return current
+
+    def load_task(self, task_id: str) -> dict[str, Any]:
+        path = self.task_file(task_id)
+        if not path.exists():
+            raise GeminiCLIError("task_not_found", f"Task not found: {task_id}")
+        data = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+        if not isinstance(data, dict) or data.get("taskId") != task_id:
+            raise GeminiCLIError("corrupt_task_record", f"Corrupt task file: {path}")
+        return data
+
+    def list_tasks(self, limit: int = 30) -> list[dict[str, Any]]:
+        self.setup()
+        items: list[dict[str, Any]] = []
+        paths = sorted((self.state_dir / "tasks").glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        for path in paths[:limit]:
+            if path.name.startswith(".") or path.is_symlink():
+                continue
+            try:
+                rec = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+                if isinstance(rec, dict):
+                    items.append(
+                        {
+                            "taskId": rec.get("taskId"),
+                            "chat": rec.get("chat"),
+                            "status": rec.get("status"),
+                            "channel": rec.get("channel"),
+                            "createdAt": rec.get("createdAt"),
+                            "updatedAt": rec.get("updatedAt"),
+                            "completedAt": rec.get("completedAt"),
+                        }
+                    )
+            except Exception:
+                continue
+        return items
+
+    def list_chats(self, include_menubar: bool = False, max_sidebar: int | None = None) -> dict[str, Any]:
+        self.setup()
+        drv, pid = self.require_ready_gui()
+        with self.ui_guard(drv, pid):
+            ok_win, _ = drv.ensure_main_window_silent(pid)
+            if not ok_win:
+                raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
+            try:
+                return drv.list_conversations(pid, include_menubar=include_menubar, max_sidebar=max_sidebar)
+            except TypeError:
+                return drv.list_conversations(pid)
+
+    def list_folders(self) -> list[dict[str, Any]]:
+        self.setup()
+        drv, pid = self.require_ready_gui()
+        with self.ui_guard(drv, pid):
+            ok_win, _ = drv.ensure_main_window_silent(pid)
+            if not ok_win:
+                raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
+            return drv.list_bookmarked_folders(pid)
+
+    def create_chat(
+        self,
+        title: str,
+        *,
+        workspace: str | None = None,
+        init_prompt: str | None = None,
+        wait_sec: float = 35.0,
+        rename: bool = False,
+        wait_for_reply: bool = True,
+    ) -> dict[str, Any]:
+        self.setup()
+        clean_title = title.strip()
+        if not clean_title:
+            raise GeminiCLIError("invalid_title", "Chat title cannot be empty.")
+        ws_path: str | None = None
+        if workspace:
+            p = Path(workspace).expanduser().resolve()
+            if not p.is_dir():
+                raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
+            ws_path = str(p)
+
+        # The init prompt doubles as the auto-title seed so an un-renamed chat is still
+        # identifiable; renaming opens an inline editor and activates Gemini.
+        prompt = init_prompt or clean_title
+        drv, pid = self.require_ready_gui()
+        with self.ui_guard(drv, pid):
+            ok, final_title, detail = drv.create_task_conversation(
+                pid,
+                target_title=clean_title,
+                init_prompt=prompt,
+                workspace_path=ws_path,
+                wait_s=wait_sec,
+                rename=rename,
+                wait_for_reply=wait_for_reply,
+                title_settle=TITLE_REWRITE_SETTLE_SEC,
+            )
+        if not ok:
+            raise GeminiCLIError(final_title or "create_chat_failed", f"Failed to create chat: {final_title} ({detail})")
+        if detail == "auto_title_pending":
+            # Async dispatch returned before Gemini named the chat; keep addressing it by the
+            # requested title and let the next poll record the real one.
+            final_title = clean_title
+        elif not rename:
+            self.save_alias(clean_title, final_title)
+        return {
+            "ok": True,
+            "requestedTitle": clean_title,
+            "chat": final_title,
+            "renameStatus": detail,
+            "workspace": ws_path,
+        }
+
+    @staticmethod
+    def _title_matches(expected: str, actual: str, method: str = "") -> bool:
+        """Accept an exact window title, or the truncated sidebar prefix/ellipsis the driver fell back to.
+
+        Long auto-generated titles are elided in the sidebar, so open_conversation reports
+        method="sidebar_prefix" or "sidebar_ellipsis" and the live window title may be a
+        prefix (possibly with trailing ellipsis) of the requested one.
+        Every entry point must use this same rule, otherwise addressing by a long title
+        succeeds in one subcommand and fails verification in the next.
+        """
+        if not actual:
+            return False
+        if actual == expected:
+            return True
+        if method == "sidebar_prefix" and expected.startswith(actual):
+            return True
+        if method == "sidebar_ellipsis":
+            stem = actual.rstrip("….").strip()
+            return len(stem) >= 10 and expected.startswith(stem)
+        return False
+
+    def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
+        """Open the first candidate title that actually resolves to the active window."""
+        last_reason = "conversation_not_found"
+        last_idx = len(titles) - 1
+        for idx, cand in enumerate(titles):
+            use_deep = idx == last_idx
+            try:
+                ok, reason = drv.open_conversation(pid, cand, deep=use_deep)
+            except TypeError:
+                ok, reason = drv.open_conversation(pid, cand)
+            if not ok:
+                last_reason = reason
+                continue
+            actual = drv.get_window_title(pid) or ""
+            if self._title_matches(cand, actual, reason):
+                return True, actual or cand, reason
+        return False, "", last_reason
+
+    @staticmethod
+    def _is_fresh_task(record: dict[str, Any], window_sec: float = 900.0) -> bool:
+        created = record.get("createdAt")
+        if not isinstance(created, str):
+            return False
+        try:
+            ts = datetime.fromisoformat(created.replace("Z", "+00:00"))
+        except ValueError:
+            return False
+        return (datetime.now(timezone.utc) - ts).total_seconds() <= window_sec
+
+    def _newest_sidebar_title(self, drv: Any, pid: int, limit: int = 8) -> str:
+        """Title of the most recent unpinned chat.
+
+        Pinned chats stay at the top of the sidebar forever, so the first row is not the
+        newest one; the chat dispatched moments ago is the first row after the pinned block.
+        """
+        info = drv.list_conversations(pid, include_menubar=False, max_sidebar=limit)
+        for c in info.get("conversations", []):
+            if isinstance(c, dict) and c.get("title") and not c.get("pinned"):
+                return str(c["title"])
+        return ""
+
+    def open_chat(self, chat_title: str) -> dict[str, Any]:
+        self.setup()
+        titles = self.resolve_chat_titles(chat_title)
+        drv, pid = self.require_ready_gui()
+        with self.ui_guard(drv, pid):
+            ok_win, _ = drv.ensure_main_window_silent(pid)
+            if not ok_win:
+                raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
+            ok, actual, reason = self._open_any_title(drv, pid, titles)
+        if not ok:
+            raise GeminiCLIError(reason, f"Failed to open chat '{chat_title}': {reason}")
+        return {"ok": True, "chat": actual, "method": reason}
+
+    def read_chat(self, chat_title: str | None = None) -> dict[str, Any]:
+        self.setup()
+        titles = self.resolve_chat_titles(chat_title) if chat_title else []
+        drv, pid = self.require_ready_gui()
+        reason = ""
+        with self.ui_guard(drv, pid):
+            ok_win, _ = drv.ensure_main_window_silent(pid)
+            if not ok_win:
+                raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
+            if titles:
+                ok, _, reason = self._open_any_title(drv, pid, titles)
+                if not ok:
+                    raise GeminiCLIError(reason, f"Failed to open chat '{chat_title}': {reason}")
+            poll = drv.poll_conversation(pid)
+        actual = str(poll.get("window_title") or "")
+        if titles and not any(self._title_matches(t, actual, reason) for t in titles):
+            raise GeminiCLIError(
+                "title_verification_failed",
+                f"Expected window title '{chat_title}', got '{actual}'.",
+            )
+        return {"ok": True, **poll}
+
+    def _try_consume_outbox(self, task_id: str, max_bytes: int) -> str | None:
+        path = self.outbox_file(task_id)
+        if not path.exists():
+            return None
+        try:
+            raw = read_regular_bytes(path, max_bytes)
+            data = decode_strict_json(raw)
+        except (GeminiCLIError, OSError):
+            # File might still be mid-write if Gemini didn't write atomically; skip this tick
+            return None
+        if not isinstance(data, dict):
+            return None
+        if data.get("taskId") != task_id:
+            return None
+        msg = data.get("message")
+        if not isinstance(msg, str) or not msg.strip() or "\x00" in msg:
+            return None
+        # Archive consumed outbox file
+        dest = self.state_dir / "done" / f"{task_id}.outbox.json"
+        try:
+            os.replace(path, dest)
+        except OSError:
+            pass
+        return msg.strip()
+
+    def _run_on_done(self, cmd: str, result: dict[str, Any]) -> dict[str, Any]:
+        env = os.environ.copy()
+        env["GEMINI_TASK_ID"] = str(result.get("taskId") or "")
+        env["GEMINI_CHAT"] = str(result.get("chat") or "")
+        env["GEMINI_STATUS"] = str(result.get("status") or "")
+        env["GEMINI_CHANNEL"] = str(result.get("channel") or "")
+        proc = subprocess.run(
+            ["/bin/sh", "-c", cmd],
+            input=str(result.get("reply") or ""),
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            timeout=60,
+            env=env,
+        )
+        return {
+            "command": cmd,
+            "exitCode": proc.returncode,
+            "stdout": proc.stdout,
+            "stderr": proc.stderr,
+        }
+
+    def dispatch_task(
+        self,
+        chat_title: str,
+        message: str,
+        *,
+        task_id: str | None = None,
+        reply_mode: str = "ax",
+        raw_mode: bool = False,
+        create_if_missing: bool = False,
+        workspace: str | None = None,
+        rename_on_create: bool = False,
+        wait_for_reply_on_create: bool = True,
+        fail_if_busy: bool = False,
+        busy_wait_timeout: float = 60.0,
+        poll_interval: float = 1.5,
+        max_message_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+        max_message_lines: int = DEFAULT_MAX_MESSAGE_LINES,
+    ) -> dict[str, Any]:
+        self.setup()
+        if not chat_title or not chat_title.strip():
+            raise GeminiCLIError("invalid_chat", "Chat title cannot be empty.")
+        requested_title = chat_title.strip()
+        chat_title = self.resolve_chat_title(requested_title)
+        if not chat_title:
+            raise GeminiCLIError("invalid_chat", "Chat title cannot be empty.")
+        if not message or not message.strip() or "\x00" in message:
+            raise GeminiCLIError("invalid_message", "Message must be non-empty UTF-8 text without NUL bytes.")
+        if len(message.encode("utf-8")) > max_message_bytes or len(message.splitlines()) > max_message_lines:
+            raise GeminiCLIError(
+                "message_limit_exceeded",
+                f"Message exceeds limit ({max_message_bytes} bytes / {max_message_lines} lines).",
+            )
+        if reply_mode not in ("auto", "outbox", "ax"):
+            raise GeminiCLIError("invalid_reply_mode", f"Unsupported reply mode: {reply_mode}")
+
+        tid = task_id or make_task_id()
+        if not TASK_ID_RE.fullmatch(tid):
+            raise GeminiCLIError("invalid_task_id", f"Invalid task ID: {tid}")
+        if self.task_file(tid).exists():
+            raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
+
+        self.apply_default_model()
+        drv, pid = self.require_ready_gui()
+
+        # Check existence if create_if_missing requested.
+        # Only the recent sidebar window is scanned: a full 700+ row walk costs ~15s, and a
+        # chat old enough to fall outside the top 80 is not one a caller is reusing.
+        fresh_chat = False
+        if create_if_missing:
+            with self.ui_guard(drv, pid):
+                ok_win, _ = drv.ensure_main_window_silent(pid)
+                if not ok_win:
+                    raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
+                conv_info = drv.list_conversations(pid, include_menubar=False, max_sidebar=80)
+                titles = {
+                    c.get("title")
+                    for c in conv_info.get("conversations", [])
+                    if isinstance(c, dict)
+                }
+            if chat_title not in titles:
+                if not rename_on_create:
+                    # Submit the real message as the first turn instead of seeding the chat with
+                    # its requested title: the seed makes Gemini answer a throwaway prompt, and
+                    # waiting for that reply cost ~35s per create.
+                    ws_path: str | None = None
+                    if workspace:
+                        p = Path(workspace).expanduser().resolve()
+                        if not p.is_dir():
+                            raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
+                        ws_path = str(p)
+                    with self.ui_guard(drv, pid):
+                        ok_prep, prep_reason = drv.prepare_new_task_conversation(
+                            pid, workspace_path=ws_path
+                        )
+                    if not ok_prep:
+                        raise GeminiCLIError(
+                            prep_reason, f"Could not create a new chat: {prep_reason}."
+                        )
+                    fresh_chat = True
+                else:
+                    created = self.create_chat(
+                        chat_title,
+                        workspace=workspace,
+                        rename=True,
+                        wait_for_reply=wait_for_reply_on_create,
+                    )
+                    chat_title = created["chat"]
+                    fresh_chat = created.get("renameStatus") in ("auto_titled", "auto_title_pending")
+
+        deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
+        while True:
+            drv, pid = self.require_ready_gui()
+            with self.ui_guard(drv, pid):
+                ok_win, _ = drv.ensure_main_window_silent(pid)
+                if not ok_win:
+                    raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
+                if fresh_chat:
+                    # We just created this chat, so it is already the active window; locating it
+                    # again by its requested title would miss (Gemini renamed it) and cost a
+                    # full sidebar walk plus a search fallback.
+                    open_reason = "freshly_created"
+                else:
+                    cand_titles = list(dict.fromkeys([chat_title, *self.resolve_chat_titles(requested_title)]))
+                    ok_open, opened_title, open_reason = self._open_any_title(
+                        drv, pid, cand_titles
+                    )
+                    if not ok_open:
+                        raise GeminiCLIError(open_reason, f"Could not open chat '{chat_title}': {open_reason}")
+                    if opened_title and opened_title != chat_title:
+                        self.save_alias(requested_title, opened_title)
+                        chat_title = opened_title
+                poll = drv.poll_conversation(pid)
+                active_title = str(poll.get("window_title") or "")
+                if fresh_chat:
+                    if active_title and active_title not in gemini_ax.NEW_CHAT_TITLES:
+                        if active_title != chat_title:
+                            self.save_alias(requested_title, active_title)
+                        chat_title = active_title
+                elif not self._title_matches(chat_title, active_title, open_reason):
+                    raise GeminiCLIError(
+                        "title_verification_failed",
+                        f"Expected '{chat_title}', active window is '{active_title}'.",
+                    )
+                elif active_title and active_title != chat_title:
+                    # Sidebar hit a truncated prefix; keep using the live title for polling.
+                    self.save_alias(requested_title, active_title)
+                    chat_title = active_title
+                if poll.get("confirmation_card"):
+                    raise GeminiCLIError(
+                        "needs_attention",
+                        f"Chat '{chat_title}' is waiting on a manual confirmation card ({poll.get('confirmation_card')}).",
+                        exit_code=EXIT_NEEDS_ATTENTION,
+                    )
+                if poll.get("busy"):
+                    if fail_if_busy or time.monotonic() >= deadline:
+                        raise GeminiCLIError(
+                            "chat_busy",
+                            f"Chat '{chat_title}' is currently busy generating a response.",
+                            exit_code=EXIT_BUSY,
+                        )
+                else:
+                    outbox_path = self.outbox_file(tid)
+                    prompt_to_send = (
+                        message
+                        if raw_mode
+                        else build_framed_prompt(
+                            tid,
+                            message,
+                            outbox_path,
+                            reply_mode=reply_mode,
+                            title_hint=chat_title if fresh_chat else "",
+                        )
+                    )
+                    ok_sub, sub_reason = drv.write_prompt_and_submit(pid, prompt_to_send)
+                    if not ok_sub:
+                        raise GeminiCLIError(sub_reason, f"Failed to submit prompt to '{chat_title}': {sub_reason}")
+                    if fresh_chat:
+                        # Record the auto-generated title now so later polls can find the chat.
+                        named = drv.wait_for_chat_title(pid, timeout_s=3.0)
+                        if named:
+                            self.save_alias(requested_title, named)
+                            chat_title = named
+                    break
+            time.sleep(min(poll_interval, 2.0))
+
+        now_ts = now_iso()
+        record: dict[str, Any] = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat_title,
+            "requestedChat": requested_title,
+            "status": "in_flight",
+            "replyMode": reply_mode,
+            "rawMode": raw_mode,
+            "sentMessage": message if raw_mode else "",
+            "outboxPath": str(self.outbox_file(tid)),
+            "submitDetail": sub_reason,
+            "baselineTextLen": len(str(poll.get("text") or "")),
+            "baselineChunks": poll.get("chunks") or [],
+            "createdAt": now_ts,
+            "updatedAt": now_ts,
+            "completedAt": None,
+            "channel": None,
+            "reply": None,
+        }
+        with self._task_lock(tid):
+            path = self.task_file(tid)
+            if path.exists():
+                raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
+            atomic_write_json(path, record)
+        return record
+
+    def check_task_once(
+        self,
+        record: dict[str, Any],
+        *,
+        grace_seconds: float = 4.0,
+        max_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+        max_lines: int = DEFAULT_MAX_MESSAGE_LINES,
+        runtime_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Perform a single non-blocking poll check for an in-flight task."""
+        tid = record["taskId"]
+        chat_title = record["chat"]
+        requested_chat = str(record.get("requestedChat") or chat_title)
+        resolved = self.resolve_chat_titles(requested_chat)
+        candidates = list(dict.fromkeys([chat_title, *resolved])) if chat_title != requested_chat else resolved
+        reply_mode = record.get("replyMode", "auto")
+        raw_mode = bool(record.get("rawMode", False))
+        state = runtime_state if runtime_state is not None else {}
+        now_mono = time.monotonic()
+
+        if record.get("status") == "completed" and record.get("reply") is not None:
+            return record
+
+        def _persist(updates: dict[str, Any]) -> dict[str, Any]:
+            merged = self.update_task(tid, updates, base_record=record)
+            record.update(merged)
+            return record
+
+        # 1. Primary channel: structured outbox JSON (honored whenever written)
+        if not raw_mode:
+            outbox_msg = self._try_consume_outbox(tid, max(max_bytes * 2, DEFAULT_MAX_RECEIPT_BYTES))
+            if outbox_msg is not None:
+                clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
+                now_ts = now_iso()
+                return _persist(
+                    {
+                        "status": "completed",
+                        "channel": "outbox_json",
+                        "reply": clipped,
+                        "completedAt": now_ts,
+                        "updatedAt": now_ts,
+                        "lastLookupError": None,
+                    }
+                )
+
+        drv, pid = self.require_ready_gui()
+
+        # 2. Lightweight sidebar check first (only the recent window: a full 700+ row scan
+        #    costs 15s, and an in-flight task is always near the top of the sidebar).
+        badge: str | None = None
+        seen_titles: list[str] = []
+        sidebar_titles: set[str] = set()
+        sidebar_ok = False
+        current_win_title = ""
+        try:
+            with self.ui_guard(drv, pid):
+                conv_info = drv.list_conversations(pid, include_menubar=False, max_sidebar=40)
+            sidebar_ok = True
+            current_win_title = str(conv_info.get("currentTitle") or "")
+            for c in conv_info.get("conversations", []):
+                if not isinstance(c, dict):
+                    continue
+                t = c.get("title")
+                if isinstance(t, str) and t:
+                    sidebar_titles.add(t)
+                    if len(seen_titles) < 10:
+                        seen_titles.append(t)
+                    if t in candidates and badge is None:
+                        badge = c.get("badge")
+        except Exception:
+            badge = None
+
+        def _record_lookup_failure(reason: str) -> dict[str, Any]:
+            now_ts = now_iso()
+            return _persist(
+                {
+                    "lastLookupError": reason,
+                    "lastSeenTitles": seen_titles,
+                    "lastLookupAt": now_ts,
+                    "lookupFailures": int(record.get("lookupFailures") or 0) + 1,
+                    "updatedAt": now_ts,
+                }
+            )
+
+        if badge == "needs_attention":
+            return _persist({"status": "needs_attention", "updatedAt": now_iso()})
+
+        if badge == "in_progress":
+            state["idle_since"] = None
+            state["stable_since"] = None
+            state["stable_count"] = 0
+            state["last_poll_len"] = None
+            state["last_poll_text"] = None
+            state["saw_activity"] = True
+            if record.get("status") != "in_flight":
+                _persist({"status": "in_flight", "updatedAt": now_iso()})
+            return record
+
+        # Wait grace period after becoming idle (allows outbox write or streaming settle).
+        # Skip the extra grace delay in AX-only mode when the sidebar already reports "ready".
+        effective_grace = 0.0 if (reply_mode == "ax" and badge == "ready") else grace_seconds
+        idle_since = state.get("idle_since")
+        if idle_since is None:
+            state["idle_since"] = now_mono
+            if effective_grace > 0:
+                return record
+            idle_since = now_mono
+        if (now_mono - float(idle_since)) < effective_grace:
+            return record
+
+        # Re-check outbox right before touching UI
+        if not raw_mode:
+            outbox_msg = self._try_consume_outbox(tid, max(max_bytes * 2, DEFAULT_MAX_RECEIPT_BYTES))
+            if outbox_msg is not None:
+                clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
+                now_ts = now_iso()
+                return _persist(
+                    {
+                        "status": "completed",
+                        "channel": "outbox_json",
+                        "reply": clipped,
+                        "completedAt": now_ts,
+                        "updatedAt": now_ts,
+                        "lastLookupError": None,
+                    }
+                )
+
+        # 3. Fallback / AX capture channel
+        ok_win = False
+        ok_open = False
+        open_reason = "conversation_not_found"
+        probe: dict[str, Any] | None = None
+        poll: dict[str, Any] = {}
+        with self.ui_guard(drv, pid):
+            ok_win, _ = drv.ensure_main_window_silent(pid)
+            if ok_win:
+                # For freshly dispatched tasks whose recorded auto-title has already vanished
+                # from the top of the sidebar (Gemini rewrote it), probe the newest unpinned
+                # row first so we don't burn 15s+ per stale title on full sidebar/search scans.
+                tried_newest = False
+                if (
+                    sidebar_ok
+                    and self._is_fresh_task(record)
+                    and not any(t in sidebar_titles for t in candidates)
+                    and current_win_title not in candidates
+                ):
+                    newest = self._newest_sidebar_title(drv, pid)
+                    if newest and newest not in candidates:
+                        tried_newest = True
+                        ok_try, _, reason_try = self._open_any_title(drv, pid, [newest])
+                        if ok_try:
+                            cand_probe = drv.poll_conversation(pid)
+                            if tid in str(cand_probe.get("text") or ""):
+                                ok_open, open_reason = True, reason_try
+                                probe = cand_probe
+                                self.save_alias(str(record.get("requestedChat") or chat_title), newest)
+                                candidates = [newest, *candidates]
+                if not ok_open:
+                    ok_open, _, open_reason = self._open_any_title(drv, pid, candidates)
+                if not ok_open and not tried_newest and self._is_fresh_task(record):
+                    # Gemini renames a chat after its first reply, so a title recorded at dispatch
+                    # time can vanish. The chat dispatched moments ago is the first unpinned row.
+                    newest = self._newest_sidebar_title(drv, pid)
+                    if newest and newest not in candidates:
+                        ok_try, _, reason_try = self._open_any_title(drv, pid, [newest])
+                        if ok_try:
+                            cand_probe = drv.poll_conversation(pid)
+                            # Adopt this chat only if it really holds this task's dispatch marker;
+                            # otherwise the fallback could silently address the wrong conversation.
+                            if tid in str(cand_probe.get("text") or ""):
+                                ok_open, open_reason = True, reason_try
+                                probe = cand_probe
+                                self.save_alias(str(record.get("requestedChat") or chat_title), newest)
+                                candidates = [newest, *candidates]
+                if ok_open:
+                    poll = probe if probe is not None else drv.poll_conversation(pid)
+
+        if not ok_win:
+            return _record_lookup_failure("no_main_window")
+        if not ok_open:
+            return _record_lookup_failure(open_reason or "conversation_not_found")
+
+        active_now = str(poll.get("window_title") or "")
+        if not any(self._title_matches(t, active_now, open_reason) for t in candidates):
+            return _record_lookup_failure(f"title_mismatch:{active_now or '(empty)'}")
+        if active_now and active_now != chat_title:
+            # Gemini renamed the chat after the reply; keep both titles addressable.
+            self.save_alias(str(record.get("requestedChat") or chat_title), active_now)
+            chat_title = active_now
+            _persist({"chat": chat_title, "lastLookupError": None, "updatedAt": now_iso()})
+
+        if poll.get("confirmation_card"):
+            return _persist(
+                {
+                    "status": "needs_attention",
+                    "confirmationCard": poll.get("confirmation_card"),
+                    "lastLookupError": None,
+                    "updatedAt": now_iso(),
+                }
+            )
+
+        if poll.get("busy"):
+            state["idle_since"] = None
+            state["stable_since"] = None
+            state["stable_count"] = 0
+            state["last_poll_len"] = None
+            state["last_poll_text"] = None
+            state["saw_activity"] = True
+            if record.get("status") != "in_flight" or record.get("lastLookupError"):
+                _persist({"status": "in_flight", "lastLookupError": None, "updatedAt": now_iso()})
+            return record
+
+        has_sentinel, reply_text = extract_gemini_reply(
+            poll_text=str(poll.get("text") or ""),
+            task_id=tid,
+            baseline_chunks=record.get("baselineChunks"),
+            current_chunks=poll.get("chunks"),
+            raw_mode=raw_mode,
+            sent_message=str(record.get("sentMessage") or ""),
+            max_bytes=max_bytes,
+            max_lines=max_lines,
+        )
+        if not reply_text:
+            return record
+
+        base_len = int(record.get("baselineTextLen") or 0)
+        cur_total_len = len(str(poll.get("text") or ""))
+        if not has_sentinel and cur_total_len <= base_len + 4:
+            return record
+
+        # Explicit DONE sentinel with not-busy state is authoritative on both one-shot and --wait.
+        if has_sentinel:
+            now_ts = now_iso()
+            return _persist(
+                {
+                    "status": "completed",
+                    "channel": "ax_sentinel",
+                    "reply": reply_text,
+                    "completedAt": now_ts,
+                    "updatedAt": now_ts,
+                    "lastLookupError": None,
+                }
+            )
+
+        # Non-sentinel fallback: use fresh monotonic time after AX I/O and require longer
+        # stability (stricter when copy button is absent or in framed mode) to prevent
+        # multi-step pauses from triggering false completions.
+        after_mono = time.monotonic()
+        prev_len = state.get("last_poll_len")
+        prev_text = state.get("last_poll_text")
+        stable_since = state.get("stable_since")
+        stable_count = int(state.get("stable_count") or 0)
+        cur_len = len(reply_text)
+        has_copy = bool(poll.get("has_copy_button"))
+
+        if prev_len == cur_len and prev_text == reply_text and stable_since is not None:
+            stable_count += 1
+            state["stable_count"] = stable_count
+            elapsed_stable = after_mono - float(stable_since)
+            if raw_mode:
+                min_count = 2 if has_copy else 3
+                min_sec = RAW_STABLE_SEC_WITH_COPY if has_copy else RAW_STABLE_SEC_NO_COPY
+            else:
+                min_count = 3 if has_copy else 4
+                min_sec = NO_SENTINEL_STABLE_SEC_WITH_COPY if has_copy else NO_SENTINEL_STABLE_SEC_NO_COPY
+            if stable_count >= min_count and elapsed_stable >= min_sec:
+                now_ts = now_iso()
+                return _persist(
+                    {
+                        "status": "completed",
+                        "channel": "ax_stable",
+                        "reply": reply_text,
+                        "completedAt": now_ts,
+                        "updatedAt": now_ts,
+                        "lastLookupError": None,
+                    }
+                )
+        else:
+            state["last_poll_len"] = cur_len
+            state["last_poll_text"] = reply_text
+            state["stable_since"] = after_mono
+            state["stable_count"] = 1
+
+        return record
+
+    def wait_for_task(
+        self,
+        task_id: str,
+        *,
+        timeout: float = 600.0,
+        poll_interval: float = 1.5,
+        grace_seconds: float = 4.0,
+        wait_attention: bool = False,
+        out_path: str | None = None,
+        on_done_cmd: str | None = None,
+        max_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
+        max_lines: int = DEFAULT_MAX_MESSAGE_LINES,
+    ) -> tuple[int, dict[str, Any]]:
+        record = self.load_task(task_id)
+        started = time.monotonic()
+        deadline = started + max(1.0, float(timeout))
+        runtime_state: dict[str, Any] = {}
+        attention_warned = False
+
+        def _build_completed_result(rec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 1)
+            result: dict[str, Any] = {
+                "ok": True,
+                "taskId": task_id,
+                "chat": rec["chat"],
+                "status": "completed",
+                "channel": rec.get("channel"),
+                "durationMs": duration_ms,
+                "reply": rec.get("reply") or "",
+            }
+            if out_path:
+                raw_out = Path(out_path).expanduser()
+                out_p = raw_out.parent.resolve() / raw_out.name
+                atomic_write_bytes(out_p, (result["reply"] + "\n").encode("utf-8"), mode=0o644)
+                result["outFile"] = str(out_p)
+            if on_done_cmd:
+                result["onDone"] = self._run_on_done(on_done_cmd, result)
+            return EXIT_OK, result
+
+        while True:
+            record = self.check_task_once(
+                record,
+                grace_seconds=grace_seconds,
+                max_bytes=max_bytes,
+                max_lines=max_lines,
+                runtime_state=runtime_state,
+            )
+            status = record.get("status")
+            if status == "completed":
+                return _build_completed_result(record)
+
+            if status == "needs_attention":
+                if not wait_attention:
+                    return EXIT_NEEDS_ATTENTION, {
+                        "ok": False,
+                        "taskId": task_id,
+                        "chat": record["chat"],
+                        "status": "needs_attention",
+                        "confirmationCard": record.get("confirmationCard"),
+                        "message": f"Chat '{record['chat']}' requires manual confirmation in Gemini.app. "
+                        f"After confirming, run: gemini-desktop poll {task_id} --wait",
+                    }
+                if not attention_warned:
+                    attention_warned = True
+                    print(
+                        f"[gemini-desktop] Waiting for manual confirmation in Gemini.app chat '{record['chat']}'...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+            if time.monotonic() >= deadline:
+                merged = self.update_task(
+                    task_id,
+                    {"status": "timeout", "updatedAt": now_iso()},
+                    base_record=record,
+                )
+                record.update(merged)
+                if record.get("status") == "completed" and record.get("reply") is not None:
+                    return _build_completed_result(record)
+                err_suffix = (
+                    f" (lastLookupError={record['lastLookupError']})"
+                    if record.get("lastLookupError")
+                    else ""
+                )
+                timeout_res: dict[str, Any] = {
+                    "ok": False,
+                    "taskId": task_id,
+                    "chat": record["chat"],
+                    "status": "timeout",
+                    "message": f"Timed out after {timeout}s waiting for task {task_id}{err_suffix}. "
+                    f"Resume checking with: gemini-desktop poll {task_id} --wait",
+                }
+                if record.get("lastLookupError"):
+                    timeout_res["lastLookupError"] = record.get("lastLookupError")
+                    timeout_res["lastSeenTitles"] = record.get("lastSeenTitles") or []
+                return EXIT_TIMEOUT, timeout_res
+
+            time.sleep(max(0.2, float(poll_interval)))
+
+
+def _frontmost_app_pid() -> int | None:
+    """Return the PID of the frontmost application (None when unavailable)."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        asn = subprocess.run(
+            ["/usr/bin/lsappinfo", "front"], capture_output=True, text=True, timeout=5
+        ).stdout.strip()
+        if not asn:
+            return None
+        info = subprocess.run(
+            ["/usr/bin/lsappinfo", "info", "-only", "pid", asn],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+        m = re.search(r'"pid"\s*=\s*(\d+)', info)
+        return int(m.group(1)) if m else None
+    except Exception:
+        return None
+
+
+def _activate_app(pid: int) -> None:
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/osascript",
+                "-e",
+                f'tell application "System Events" to set frontmost of (first application process whose unix id is {pid}) to true',
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        pass
+
+
+@contextmanager
+def focus_guard(drv: Any, pid: int) -> Iterator[None]:
+    """Never leave Gemini.app in the foreground; restore the pre-existing front app.
+
+    All UI work goes through Accessibility (no activation), so this is a backstop:
+    if an operation ever does raise Gemini, the previously frontmost app is
+    re-activated and a previously hidden Gemini window is hidden again.
+    """
+    try:
+        was_hidden = bool(drv.is_hidden(pid))
+    except Exception:
+        was_hidden = False
+    front_before = _frontmost_app_pid()
+    try:
+        yield
+    finally:
+        try:
+            if was_hidden:
+                drv.set_hidden(pid, True)
+            if front_before and front_before != pid and _frontmost_app_pid() == pid:
+                _activate_app(front_before)
+        except Exception:
+            pass
+
+
+def read_gemini_app_info() -> dict[str, Any]:
+    for app_path in (Path("/Applications/Gemini.app"), Path.home() / "Applications/Gemini.app"):
+        info_plist = app_path / "Contents/Info.plist"
+        if info_plist.exists():
+            version = None
+            try:
+                version = plistlib.loads(info_plist.read_bytes()).get("CFBundleShortVersionString")
+            except Exception:
+                pass
+            return {"installed": True, "path": str(app_path), "version": version}
+    return {"installed": False, "path": None, "version": None}
+
+
+def cmd_doctor(client: GeminiDesktopClient, as_json: bool) -> int:
+    client.setup()
+    probes = client.probes()
+    app_info = read_gemini_app_info()
+    tcc_py = resolve_tcc_python()
+    win_title = None
+    if probes.get("axTrusted") and probes.get("geminiPid"):
+        try:
+            win_title = client.ax().get_window_title(int(probes["geminiPid"]))
+        except Exception:
+            win_title = None
+
+    ready = bool(
+        app_info["installed"]
+        and probes.get("geminiRunning")
+        and probes.get("axTrusted")
+        and not probes.get("screenLocked")
+    )
+    report = {
+        "ok": ready,
+        "python": sys.version.split()[0],
+        "pythonExecutable": os.path.realpath(sys.executable),
+        "tccPython": tcc_py,
+        "stateDir": str(client.state_dir),
+        "geminiApp": app_info,
+        "probes": probes,
+        "geminiWindowTitle": win_title,
+    }
+    if as_json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        print(f"Ready        : {ready}")
+        print(f"State Dir    : {client.state_dir}")
+        print(f"Python       : {report['python']} ({report['pythonExecutable']})")
+        print(f"TCC Python   : {tcc_py}")
+        print(f"Gemini.app   : installed={app_info['installed']} version={app_info['version']} running={probes['geminiRunning']} pid={probes['geminiPid']}")
+        print(f"AX Trusted   : {probes['axTrusted']} | Screen Locked: {probes['screenLocked']}")
+        print(f"Active Title : {win_title!r}")
+        if not probes.get("axTrusted"):
+            print("Hint         : Grant Accessibility permission to your terminal app (or TCC Python above) in System Settings -> Privacy & Security -> Accessibility.")
+    return EXIT_OK if ready else EXIT_ERROR
+
+
+def cmd_chats(client: GeminiDesktopClient, as_json: bool, include_all: bool = False) -> int:
+    # A 700-row sidebar takes ~15s to walk; the default listing stops at 100 recent chats.
+    info = client.list_chats(include_menubar=include_all, max_sidebar=None if include_all else 100)
+    if as_json:
+        print(json.dumps({"ok": True, **info}, ensure_ascii=False, indent=2))
+    else:
+        active = info.get("currentTitle") or info.get("window_title")
+        print(f"Active window: {active!r}")
+        for idx, c in enumerate(info.get("conversations", []), 1):
+            flags: list[str] = []
+            if c.get("pinned"):
+                flags.append("pinned")
+            if c.get("badge"):
+                flags.append(str(c["badge"]))
+            suffix = f"  [{', '.join(flags)}]" if flags else ""
+            print(f"{idx:2d}. {c.get('title')}{suffix}")
+    return EXIT_OK
+
+
+def cmd_folders(client: GeminiDesktopClient, as_json: bool) -> int:
+    folders = client.list_folders()
+    if as_json:
+        print(json.dumps({"ok": True, "folders": folders}, ensure_ascii=False, indent=2))
+    else:
+        if not folders:
+            print("(no bookmarked folders found in Gemini.app)")
+        for f in folders:
+            print(f"- {f.get('name')}  ({f.get('path') or 'path unknown'})")
+    return EXIT_OK
+
+
+def cmd_model(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    if args.clear_default:
+        client.update_config({"defaultModel": None})
+        res: dict[str, Any] = {"ok": True, "defaultModel": None, "model": client.current_model()}
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            print("Default model cleared.")
+        return EXIT_OK
+
+    if args.name:
+        res = client.set_model(args.name, direction=args.direction)
+        if args.set_default:
+            client.update_config({"defaultModel": res["model"]})
+            res["defaultModel"] = res["model"]
+        else:
+            res["defaultModel"] = client.config().get("defaultModel")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res.get("changed"):
+                print(f"{res['from']} -> {res['model']}")
+            else:
+                print(res["model"])
+        return EXIT_OK
+
+    res = {"ok": True, "model": client.current_model(), "defaultModel": client.config().get("defaultModel")}
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"Current model : {res['model']}")
+        print(f"Default model : {res['defaultModel'] or '(none)'}")
+    return EXIT_OK
+
+
+def cmd_new(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    res = client.create_chat(
+        args.title,
+        workspace=args.workspace,
+        init_prompt=args.init_prompt,
+        wait_sec=args.wait_sec,
+        rename=args.rename,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res["chat"])
+    return EXIT_OK
+
+
+def cmd_open(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    res = client.open_chat(args.chat)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(f"Opened: {res['chat']} ({res['method']})")
+    return EXIT_OK
+
+
+def cmd_read(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    res = client.read_chat(args.chat)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    else:
+        print(res.get("text") or "")
+    return EXIT_OK
+
+
+def _read_message_arg(args: argparse.Namespace) -> str:
+    msg_arg = args.message
+    use_stdin = bool(args.stdin)
+    if msg_arg == "-":
+        msg_arg = None
+        use_stdin = True
+    sources = sum(bool(x) for x in (msg_arg is not None, args.file is not None, use_stdin))
+    if sources != 1:
+        raise GeminiCLIError("invalid_message_source", "Specify exactly one of --message, --file, or --stdin.")
+    if msg_arg is not None:
+        return msg_arg
+    if args.file is not None:
+        return Path(args.file).expanduser().read_text(encoding="utf-8")
+    return sys.stdin.read()
+
+
+def cmd_ask(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    message = _read_message_arg(args)
+    record = client.dispatch_task(
+        args.chat,
+        message,
+        task_id=args.task_id,
+        reply_mode=args.reply_mode,
+        raw_mode=args.raw,
+        create_if_missing=args.create,
+        workspace=args.workspace,
+        rename_on_create=args.rename,
+        wait_for_reply_on_create=bool(args.wait),
+        fail_if_busy=args.fail_if_busy,
+        busy_wait_timeout=min(float(args.timeout), 60.0),
+        poll_interval=args.poll_interval,
+        max_message_bytes=args.max_bytes,
+        max_message_lines=args.max_lines,
+    )
+    if not args.wait:
+        out = {
+            "ok": True,
+            "taskId": record["taskId"],
+            "chat": record["chat"],
+            "status": "in_flight",
+            "outboxPath": record["outboxPath"],
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(record["taskId"])
+        return EXIT_OK
+
+    code, res = client.wait_for_task(
+        record["taskId"],
+        timeout=args.timeout,
+        poll_interval=args.poll_interval,
+        grace_seconds=args.grace,
+        wait_attention=args.wait_attention,
+        out_path=args.out,
+        on_done_cmd=args.on_done,
+        max_bytes=args.max_bytes,
+        max_lines=args.max_lines,
+    )
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif code == EXIT_OK:
+        print(res.get("reply") or "")
+    else:
+        print(res.get("message") or res.get("status"), file=sys.stderr)
+    return code
+
+
+def cmd_poll(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    client.setup()
+    if args.wait:
+        code, res = client.wait_for_task(
+            args.task_id,
+            timeout=args.timeout,
+            poll_interval=args.poll_interval,
+            grace_seconds=args.grace,
+            wait_attention=args.wait_attention,
+            out_path=args.out,
+            on_done_cmd=args.on_done,
+            max_bytes=args.max_bytes,
+            max_lines=args.max_lines,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif code == EXIT_OK:
+            print(res.get("reply") or "")
+        else:
+            print(res.get("message") or res.get("status"), file=sys.stderr)
+        return code
+
+    rec = client.load_task(args.task_id)
+    rec = client.check_task_once(
+        rec,
+        grace_seconds=0.0,
+        max_bytes=args.max_bytes,
+        max_lines=args.max_lines,
+    )
+    status = rec.get("status")
+    res = {
+        "ok": status == "completed",
+        "taskId": rec["taskId"],
+        "chat": rec["chat"],
+        "status": status,
+        "channel": rec.get("channel"),
+        "reply": rec.get("reply"),
+    }
+    if status != "completed" and rec.get("lastLookupError"):
+        res["lastLookupError"] = rec.get("lastLookupError")
+        res["lastSeenTitles"] = rec.get("lastSeenTitles") or []
+    if status == "completed" and args.out:
+        raw_out = Path(args.out).expanduser()
+        out_p = raw_out.parent.resolve() / raw_out.name
+        atomic_write_bytes(out_p, ((rec.get("reply") or "") + "\n").encode("utf-8"), mode=0o644)
+        res["outFile"] = str(out_p)
+    if status == "completed" and args.on_done:
+        res["onDone"] = client._run_on_done(args.on_done, res)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif status == "completed":
+        print(rec.get("reply") or "")
+    else:
+        print(f"{rec['taskId']}: {status}", file=sys.stderr)
+    if status == "completed":
+        return EXIT_OK
+    if status == "needs_attention":
+        return EXIT_NEEDS_ATTENTION
+    return EXIT_TIMEOUT
+
+
+def cmd_tasks(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    items = client.list_tasks(limit=args.limit)
+    if args.json:
+        print(json.dumps({"ok": True, "tasks": items}, ensure_ascii=False, indent=2))
+    else:
+        if not items:
+            print("(no tasks recorded)")
+        for it in items:
+            print(f"{it.get('taskId')}  [{it.get('status')}]  chat={it.get('chat')!r}  channel={it.get('channel')}")
+    return EXIT_OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="gemini-desktop",
+        description="Standalone macOS CLI to automate Google Gemini Desktop (Gemini.app) Task conversations via native Accessibility.",
+    )
+    p.add_argument(
+        "--state-dir",
+        default=os.environ.get("GEMINI_DESKTOP_STATE_DIR") or str(DEFAULT_STATE_DIR),
+        help="Runtime state/outbox/lock directory (default: ~/.local/share/gemini-desktop)",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Check Accessibility permission, lock state, and Gemini.app readiness")
+    p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_chats = sub.add_parser("chats", help="List conversations in Gemini.app sidebar")
+    p_chats.add_argument("--all", action="store_true", help="Also scan Gemini menu bar history (slower on large accounts)")
+    p_chats.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_folders = sub.add_parser("folders", help="List bookmarked folders visible in Gemini.app")
+    p_folders.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_model = sub.add_parser("model", help="Show or switch the Gemini model (Edit -> Next/Previous Model)")
+    p_model.add_argument("name", nargs="?", help="Target model name, e.g. Neon")
+    p_model.add_argument("--set-default", action="store_true", help="Also persist as the default model for future ask calls")
+    p_model.add_argument("--clear-default", action="store_true", help="Clear the persisted default model")
+    p_model.add_argument("--direction", choices=("next", "prev"), default="next", help="Cycle direction while searching for the model")
+    p_model.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_new = sub.add_parser("new", help="Create a new Task-mode conversation and optionally attach a workspace folder")
+    p_new.add_argument("--title", required=True, help="Target conversation title")
+    p_new.add_argument("--workspace", help="Absolute path of a folder previously bookmarked in Gemini.app")
+    p_new.add_argument("--init-prompt", help="Custom initialization prompt")
+    p_new.add_argument("--wait-sec", type=float, default=35.0, help="Seconds to wait for the auto title to settle")
+    p_new.add_argument(
+        "--rename",
+        action="store_true",
+        help="Rename the chat after creation (opens Gemini's inline editor, which briefly activates the app)",
+    )
+    p_new.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_open = sub.add_parser("open", help="Silently switch Gemini.app to a conversation by exact title")
+    p_open.add_argument("--chat", required=True, help="Exact conversation title")
+    p_open.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_read = sub.add_parser("read", help="Read current text and status of a Gemini.app conversation")
+    p_read.add_argument("--chat", help="Optional exact conversation title to open before reading")
+    p_read.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    p_ask = sub.add_parser("ask", help="Send a prompt to a Gemini.app conversation and wait for (or queue) its reply")
+    p_ask.add_argument("--chat", required=True, help="Exact Gemini.app conversation title")
+    p_ask.add_argument("-m", "--message", help="Prompt text (use '-' to read from stdin)")
+    p_ask.add_argument("-f", "--file", help="Read prompt text from file")
+    p_ask.add_argument("--stdin", action="store_true", help="Read prompt text from stdin")
+    p_ask.add_argument("--create", action="store_true", help="Create the Task conversation first if it does not exist")
+    p_ask.add_argument("--workspace", help="Workspace folder to attach when --create creates a new chat")
+    p_ask.add_argument(
+        "--rename",
+        action="store_true",
+        help="With --create, rename the new chat to --chat (briefly activates Gemini's inline editor)",
+    )
+    p_ask.add_argument("--raw", action="store_true", help="Send raw message without sentinel/outbox framing")
+    p_ask.add_argument("--reply-mode", choices=("ax", "auto", "outbox"), default="ax", help="Reply collection channel (default: ax; 'auto'/'outbox' require outbox dir connected in Gemini.app)")
+    p_ask.add_argument("--wait", dest="wait", action="store_true", default=True, help="Wait synchronously for the reply (default)")
+    p_ask.add_argument("--no-wait", "--async", dest="wait", action="store_false", help="Submit and return taskId immediately")
+    p_ask.add_argument("--timeout", type=float, default=600.0, help="Wait timeout in seconds (default: 600)")
+    p_ask.add_argument("--poll-interval", type=float, default=1.5, help="Polling interval in seconds (default: 1.5)")
+    p_ask.add_argument("--grace", type=float, default=2.0, help="Grace window in seconds after idle before AX capture (default: 2.0)")
+    p_ask.add_argument("--wait-attention", action="store_true", help="Keep waiting if Gemini shows a manual confirmation card")
+    p_ask.add_argument("--fail-if-busy", action="store_true", help="Fail immediately with exit code 4 if target chat is busy")
+    p_ask.add_argument("--task-id", help="Optional custom task ID")
+    p_ask.add_argument("--out", help="Write final reply text atomically to this file")
+    p_ask.add_argument("--on-done", help="Optional shell command to run upon completion (reply fed via stdin)")
+    p_ask.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_MESSAGE_BYTES, help="Max UTF-8 bytes for message/reply")
+    p_ask.add_argument("--max-lines", type=int, default=DEFAULT_MAX_MESSAGE_LINES, help="Max lines for message/reply")
+    p_ask.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_poll = sub.add_parser("poll", help="Check or wait for an async task submitted via 'ask --no-wait'")
+    p_poll.add_argument("task_id", help="Task ID returned by 'ask --no-wait'")
+    p_poll.add_argument("--wait", action="store_true", help="Block until task completes or times out")
+    p_poll.add_argument("--timeout", type=float, default=600.0, help="Wait timeout in seconds (default: 600)")
+    p_poll.add_argument("--poll-interval", type=float, default=1.5, help="Polling interval in seconds (default: 1.5)")
+    p_poll.add_argument("--grace", type=float, default=2.0, help="Grace window in seconds after idle (default: 2.0)")
+    p_poll.add_argument("--wait-attention", action="store_true", help="Keep waiting on manual confirmation cards")
+    p_poll.add_argument("--out", help="Write final reply text atomically to this file")
+    p_poll.add_argument("--on-done", help="Optional shell command to run upon completion (reply fed via stdin)")
+    p_poll.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_MESSAGE_BYTES, help="Max UTF-8 bytes for reply")
+    p_poll.add_argument("--max-lines", type=int, default=DEFAULT_MAX_MESSAGE_LINES, help="Max lines for reply")
+    p_poll.add_argument("--json", action="store_true", help="Output structured JSON")
+
+    p_tasks = sub.add_parser("tasks", help="List recent tasks recorded in state-dir")
+    p_tasks.add_argument("--limit", type=int, default=30, help="Maximum number of tasks to show")
+    p_tasks.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+
+    return p
+
+
+def main(argv: list[str] | None = None, *, ax_driver: Any = None) -> int:
+    if hasattr(signal, "SIGPIPE"):
+        signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    client = GeminiDesktopClient(state_dir=args.state_dir, ax_driver=ax_driver)
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if args.cmd == "doctor":
+            return cmd_doctor(client, as_json)
+        if args.cmd == "chats":
+            return cmd_chats(client, as_json, include_all=bool(args.all))
+        if args.cmd == "folders":
+            return cmd_folders(client, as_json)
+        if args.cmd == "model":
+            return cmd_model(client, args)
+        if args.cmd == "new":
+            return cmd_new(client, args)
+        if args.cmd == "open":
+            return cmd_open(client, args)
+        if args.cmd == "read":
+            return cmd_read(client, args)
+        if args.cmd == "ask":
+            return cmd_ask(client, args)
+        if args.cmd == "poll":
+            return cmd_poll(client, args)
+        if args.cmd == "tasks":
+            return cmd_tasks(client, args)
+        raise GeminiCLIError("unknown_command", f"Unknown command: {args.cmd}")
+    except GeminiCLIError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": exc.code, "message": exc.message}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Error [{exc.code}]: {exc.message}", file=sys.stderr)
+        return exc.exit_code
+    except KeyboardInterrupt:
+        if as_json:
+            print(json.dumps({"ok": False, "error": "interrupted", "message": "Interrupted by user"}, ensure_ascii=False))
+        else:
+            print("Interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
