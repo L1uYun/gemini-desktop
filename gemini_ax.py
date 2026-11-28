@@ -181,6 +181,74 @@ def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
     }
 
 
+
+_NS_CACHE: dict[str, Any] = {}
+
+
+def _ns_objc() -> dict[str, Any]:
+    if not _NS_CACHE:
+        ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc") or "libobjc.dylib")
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        _NS_CACHE["send_ptr"] = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+        _NS_CACHE["send_int"] = ctypes.CFUNCTYPE(
+            ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+        _NS_CACHE["send_bool3"] = ctypes.CFUNCTYPE(
+            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool
+        )(("objc_msgSend", objc))
+        _NS_CACHE["send_ptr_int"] = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int
+        )(("objc_msgSend", objc))
+        _NS_CACHE["ws"] = _NS_CACHE["send_ptr"](
+            objc.objc_getClass(b"NSWorkspace"), objc.sel_registerName(b"sharedWorkspace")
+        )
+        _NS_CACHE["sel_front"] = objc.sel_registerName(b"frontmostApplication")
+        _NS_CACHE["sel_pid"] = objc.sel_registerName(b"processIdentifier")
+        _NS_CACHE["sel_by_pid"] = objc.sel_registerName(b"runningApplicationWithProcessIdentifier:")
+        _NS_CACHE["sel_activate"] = objc.sel_registerName(b"activateWithOptions:")
+    return _NS_CACHE
+
+
+def front_pid() -> int | None:
+    """Frontmost application PID via NSWorkspace, in-process (lsappinfo subprocesses lie under load)."""
+    try:
+        c = _ns_objc()
+        app = c["send_ptr"](c["ws"], c["sel_front"])
+        return int(c["send_int"](app, c["sel_pid"])) if app else None
+    except Exception:
+        return None
+
+
+def activate_pid(pid: int) -> bool:
+    """Bring one application forward without System Events (fast, no automation permission)."""
+    try:
+        c = _ns_objc()
+        app = c["send_ptr_int"](c["ws"], c["sel_by_pid"], int(pid))
+        if not app:
+            return False
+        return bool(c["send_bool3"](app, c["sel_activate"], True))
+    except Exception:
+        return False
+
+
+def restore_front_after_show(shown_pid: int, front_before: int | None, timeout_s: float = 1.0) -> bool:
+    """After a command that may raise an app, put the previous front app back immediately."""
+    if not front_before or front_before == shown_pid:
+        return False
+    deadline = time.monotonic() + max(0.1, timeout_s)
+    while time.monotonic() < deadline:
+        if front_pid() == shown_pid:
+            return activate_pid(front_before)
+        time.sleep(0.01)
+    return False
+
+
 def _load_frameworks() -> tuple[Any, Any, Any]:
     cf_path = ctypes.util.find_library("CoreFoundation") or "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
     ax_path = ctypes.util.find_library("ApplicationServices") or "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
@@ -705,8 +773,55 @@ class MacOSAXBridge:
                 self.set_hidden(pid, True)
             return True, False
 
-        # 没有可用窗口时，任何恢复动作（File -> Open App、从 Dock 恢复）都会把 Gemini
-        # 带到前台。宁可返回 no_main_window，也不为了一次成功去闪窗口。
+        # 没有窗口时用「文件 -> 打开应用」把窗口恢复出来（用户允许），但必须在窗口
+        # 露头的同一个瞬间把前台还给原来的应用，不能把 Gemini 留在前面。
+        front_before = front_pid()
+        app_el = self._app_el(pid)
+        try:
+            mb = self._copy_attr(app_el, "AXMenuBar")
+            if not mb:
+                return False, False
+            try:
+                file_menu = self._find_element(
+                    mb,
+                    lambda el, r: r == "AXMenuBarItem" and self._get_str(el, "AXTitle").strip().lower() in ("文件", "file"),
+                    skip_outline=False,
+                    max_depth=3,
+                )
+                root = file_menu if file_menu is not None else mb
+                try:
+                    open_item = self._find_element(
+                        root,
+                        lambda el, r: r == "AXMenuItem" and self._get_str(el, "AXTitle").strip().lower() in ("打开应用", "open app"),
+                        skip_outline=False,
+                        max_depth=5,
+                    )
+                    if open_item is None:
+                        return False, False
+                    try:
+                        if self.perform_action(open_item, "AXPress") != 0:
+                            return False, False
+                    finally:
+                        self.cf.CFRelease(open_item)
+                finally:
+                    if file_menu is not None:
+                        self.cf.CFRelease(file_menu)
+            finally:
+                self.cf.CFRelease(mb)
+        finally:
+            self.cf.CFRelease(app_el)
+
+        restore_front_after_show(pid, front_before)
+
+        deadline = time.monotonic() + max(0.3, wait_s)
+        while time.monotonic() < deadline:
+            if keep_hidden:
+                self.set_hidden(pid, True)
+            if self.has_usable_main_window(pid):
+                if keep_hidden:
+                    self.set_hidden(pid, True)
+                return True, True
+            time.sleep(0.05)
         return False, False
 
     def _find_sidebar_outline(self, win_el: int) -> int | None:

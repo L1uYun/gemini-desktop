@@ -922,17 +922,15 @@ class TestTitleAddressing(unittest.TestCase):
         ]
         self.assertEqual(gd.GeminiDesktopClient._titles_containing_task_id(titles, tid), [titles[1]])
 
-    def test_missing_window_is_not_restored_through_the_menu(self) -> None:
-        """No window -> return no_main_window; File > Open App would activate the app."""
-        bridge = gd.gemini_ax.MacOSAXBridge.__new__(gd.gemini_ax.MacOSAXBridge)
-        calls: list[str] = []
-        bridge.is_hidden = lambda pid: False  # type: ignore[assignment]
-        bridge.has_usable_main_window = lambda pid: False  # type: ignore[assignment]
-        bridge._app_el = lambda pid: calls.append("app_el")  # type: ignore[assignment]
-        ok, created = bridge.ensure_main_window_silent(4242)
-        self.assertFalse(ok)
-        self.assertFalse(created)
-        self.assertEqual(calls, [])
+    def test_restore_front_after_show_returns_focus_immediately(self) -> None:
+        """File > Open App may restore the window, but the previous app must come back at once."""
+        activated: list[int] = []
+        with patch.object(gd.gemini_ax, "front_pid", side_effect=lambda: 4242), patch.object(
+            gd.gemini_ax, "activate_pid", side_effect=lambda pid: (activated.append(pid), True)[1]
+        ):
+            ok = gd.gemini_ax.restore_front_after_show(4242, 111, timeout_s=0.5)
+        self.assertTrue(ok)
+        self.assertEqual(activated, [111])
 
     def test_prepare_refuses_hidden_app_without_touching_ui(self) -> None:
         bridge = gd.gemini_ax.MacOSAXBridge.__new__(gd.gemini_ax.MacOSAXBridge)
