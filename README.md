@@ -55,7 +55,7 @@ bash scripts/install.sh
 | 命令 | 用途 |
 | --- | --- |
 | `doctor` | 检查权限、锁屏、Gemini 是否就绪 |
-| `chats [--all]` | 列边栏对话；`--all` 额外扫菜单栏的完整历史（慢） |
+| `chats [--all]` | 列边栏对话，默认只列最近 100 条；`--all` 扫全量历史并附菜单栏（慢） |
 | `folders` | 列 Gemini 里已收藏的文件夹 |
 | `new --title X [--workspace D]` | 新建 Task 对话 |
 | `open --chat X` | 切到指定对话 |
@@ -73,7 +73,7 @@ bash scripts/install.sh
 | 码 | 含义 | 怎么办 |
 | --- | --- | --- |
 | `0` | 成功（拿到回复，或异步提交成功） | 读 `reply` 或 `taskId` |
-| `1` | 等待超时 | **不要重发**，用 `poll <taskId> --wait` 续接。若结果里带 `lastLookupError`，说明是找不到对话，不是生成慢 |
+| `1` | 等待超时，或单次 `poll` 时任务仍在生成 | **不要重发**，用 `poll <taskId> --wait` 续接。若结果里带 `lastLookupError`，说明是找不到对话，不是生成慢 |
 | `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题。窗口被隐藏或不是全尺寸时返回 `app_hidden` / `app_not_full_view`，CLI 不会把窗口唤出来；先让 Gemini 窗口出现再重试 |
 | `3` | Gemini 弹了人工确认卡或澄清提问卡 | 在 Gemini 里选完提交，再 `poll <taskId> --wait` 接回结果；或一开始加 `--wait-attention` |
 | `4` | 目标对话正在生成 | 只有加 `--fail-if-busy` 时才立即返回；默认会先等最多 60 秒 |
@@ -122,7 +122,8 @@ Gemini 会自动给对话起标题，并在回复完成后**再改写一次**（
 - `--reply-mode ax`（默认）：Gemini 直接在聊天里回答，CLI 从界面提取。不需要任何目录授权。
 - `--reply-mode auto` / `outbox`：允许或要求 Gemini 往 `<state-dir>/outbox/<taskId>.json`
   写结构化回执。只有该目录已在对应对话里被加成 Connected Folder 才会生效，
-  否则自动回退到界面提取。
+  否则自动回退到界面提取。反过来，只要 `poll` 发现了 outbox 文件就会优先消费它，
+  `ax` 模式也不例外。
 
 ### 并发
 
@@ -171,7 +172,7 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 ## 开发
 
 ```bash
-./scripts/check.sh    # 29 项离线单测，不碰真实 Gemini
+./scripts/check.sh    # 46 项离线单测，不碰真实 Gemini
 ```
 
 仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。

@@ -40,6 +40,7 @@ class FakeAXDriver:
         self.poll_states: dict[str, list[dict]] = {}
         self.submitted: list[tuple[str, str]] = []
         self.created: list[dict] = []
+        self.menubar_titles: list[str] = []
         self.model = "Hydrogen"
         self.model_cycle = ["Hydrogen", "Neon", "Oxygen"]
 
@@ -70,6 +71,13 @@ class FakeAXDriver:
         convs = list(self.conversations)
         if max_sidebar is not None:
             convs = convs[:max_sidebar]
+        if include_menubar and self.menubar_titles:
+            seen = {c["title"] for c in convs}
+            convs += [
+                {"title": t, "pinned": False, "badge": None, "source": "menubar"}
+                for t in self.menubar_titles
+                if t not in seen
+            ]
         return {"hasWindow": True, "currentTitle": self.active_title, "conversations": convs}
 
     def list_bookmarked_folders(self, pid: int) -> list[dict]:
@@ -80,6 +88,9 @@ class FakeAXDriver:
             if c["title"] == target_title:
                 self.active_title = target_title
                 return True, "sidebar"
+        if target_title in self.menubar_titles:
+            self.active_title = target_title
+            return True, "menubar"
         return False, "conversation_not_found"
 
     def poll_conversation(self, pid: int) -> dict:
@@ -787,124 +798,6 @@ class TestFocusGuard(unittest.TestCase):
         self.assertTrue(drv.hidden)
 
 
-
-class TestModelSwitch(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.drv = FakeAXDriver()
-
-        def fake_press(_instance: object, direction: str) -> None:
-            cycle = self.drv.model_cycle
-            idx = cycle.index(self.drv.model)
-            step = 1 if direction == "next" else -1
-            self.drv.model = cycle[(idx + step) % len(cycle)]
-
-        self._patcher = patch.object(
-            gd.GeminiDesktopClient, "_press_model_menu", autospec=True, side_effect=fake_press
-        )
-        self._patcher.start()
-        self.addCleanup(self._patcher.stop)
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def _client(self) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=self.drv)
-
-    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
-        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
-            code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
-        return code, out_buf.getvalue(), err_buf.getvalue()
-
-    def test_parse_model_label(self) -> None:
-        import gemini_ax
-
-        self.assertEqual(gemini_ax.parse_model_label("Neon，选择模型"), "Neon")
-        self.assertEqual(gemini_ax.parse_model_label("Hydrogen, Choose model"), "Hydrogen")
-        self.assertEqual(gemini_ax.parse_model_label("Oxygen: select model"), "Oxygen")
-        self.assertIsNone(gemini_ax.parse_model_label(""))
-
-    def test_model_show(self) -> None:
-        code, out, _ = self._run_cli(["model", "--json"])
-        self.assertEqual(code, gd.EXIT_OK)
-        res = json.loads(out)
-        self.assertEqual(res["model"], "Hydrogen")
-        self.assertIsNone(res["defaultModel"])
-
-    def test_switch_model_cycles_until_match(self) -> None:
-        res = self._client().set_model("Oxygen")
-        self.assertTrue(res["changed"])
-        self.assertEqual(res["from"], "Hydrogen")
-        self.assertEqual(res["model"], "Oxygen")
-        self.assertEqual(self.drv.model, "Oxygen")
-
-    def test_switch_model_not_found_restores_original(self) -> None:
-        with self.assertRaises(gd.GeminiCLIError) as ctx:
-            self._client().set_model("Unobtainium")
-        self.assertEqual(ctx.exception.code, "model_not_found")
-        self.assertEqual(self.drv.model, "Hydrogen")
-
-    def test_set_default_persists_and_applies_before_ask(self) -> None:
-        code, out, _ = self._run_cli(["model", "Neon", "--set-default", "--json"])
-        self.assertEqual(code, gd.EXIT_OK)
-        res = json.loads(out)
-        self.assertEqual(res["model"], "Neon")
-        self.assertEqual(res["defaultModel"], "Neon")
-
-        # Another process drifts the model away; the next ask must restore the default first.
-        self.drv.model = "Hydrogen"
-        code, _, err = self._run_cli(["ask", "--chat", "Reviewer", "--no-wait", "-m", "hi", "--json"])
-        self.assertEqual(code, gd.EXIT_OK, msg=err)
-        self.assertEqual(self.drv.model, "Neon")
-
-    def test_clear_default(self) -> None:
-        cfg = {"schemaVersion": 1, "defaultModel": "Neon"}
-        gd.atomic_write_json(self.state_dir / "config.json", cfg)
-        code, _, _ = self._run_cli(["model", "--clear-default", "--json"])
-        self.assertEqual(code, gd.EXIT_OK)
-        data = json.loads((self.state_dir / "config.json").read_text(encoding="utf-8"))
-        self.assertIsNone(data["defaultModel"])
-
-
-class TestFocusGuard(unittest.TestCase):
-    """Gemini.app must never be left in the foreground after a CLI operation."""
-
-    def _run(self, front_sequence: list[int | None], hidden: bool = False):
-        drv = FakeAXDriver()
-        drv.hidden = hidden
-        activated: list[int] = []
-        seq = list(front_sequence)
-
-        def fake_front() -> int | None:
-            return seq.pop(0) if seq else None
-
-        with patch.object(gd, "_frontmost_app_pid", side_effect=fake_front), patch.object(
-            gd, "_activate_app", side_effect=activated.append
-        ):
-            with gd.focus_guard(drv, 4242):
-                pass
-        return activated, drv
-
-    def test_restores_previous_front_app_when_gemini_stolen(self) -> None:
-        activated, _ = self._run([111, 4242])
-        self.assertEqual(activated, [111])
-
-    def test_no_activation_when_front_app_unchanged(self) -> None:
-        activated, _ = self._run([111, 111])
-        self.assertEqual(activated, [])
-
-    def test_never_steals_from_gemini_when_it_was_already_front(self) -> None:
-        activated, _ = self._run([4242, 4242])
-        self.assertEqual(activated, [])
-
-    def test_hidden_gemini_is_hidden_again(self) -> None:
-        _, drv = self._run([111, 111], hidden=True)
-        self.assertTrue(drv.hidden)
-
-
 class TestTitleAddressing(unittest.TestCase):
     def test_title_matches_normalizes_quotes_and_newlines(self) -> None:
         self.assertTrue(
@@ -941,6 +834,176 @@ class TestTitleAddressing(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "app_hidden")
         self.assertEqual(calls, [])
+
+
+class TestAuditRegressions(unittest.TestCase):
+    """Guards for the blockers found by the independent audit (B2/B4/B5/B6/B7)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str) -> dict:
+        return {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Reviewer",
+            "requestedChat": "Reviewer",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": True,
+            "sentMessage": "hi",
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "completedAt": None,
+            "channel": None,
+            "reply": None,
+        }
+
+    def test_chrome_filter_keeps_legitimate_english_greetings(self) -> None:
+        ax = gd.gemini_ax
+        self.assertFalse(ax.is_chrome_text("Hi Alice,"))
+        self.assertFalse(ax.is_chrome_text("Hi team, please review the draft."))
+        self.assertTrue(ax.is_chrome_text("Hi, what's on your mind?"))
+
+    def test_walk_reports_budget_truncation(self) -> None:
+        ax = gd.gemini_ax
+        nodes = {i: [i + 1] if i < 11 else [] for i in range(12)}
+
+        class FakeCF:
+            @staticmethod
+            def CFArrayGetTypeID() -> int:
+                return 7
+
+            @staticmethod
+            def CFGetTypeID(_ref: object) -> int:
+                return 7
+
+            @staticmethod
+            def CFArrayGetCount(ref: list) -> int:
+                return len(ref)
+
+            @staticmethod
+            def CFArrayGetValueAtIndex(ref: list, idx: int) -> int:
+                return ref[idx]
+
+            @staticmethod
+            def CFRelease(_ref: object) -> None:
+                return None
+
+        class ChainBridge:
+            cf = FakeCF()
+
+            def _get_str(self, _el: int, _attr: str) -> str:
+                return "AXGroup"
+
+            def _copy_attr(self, el: int, _attr: str) -> list:
+                return nodes[el]
+
+        bridge = ChainBridge()
+        seen: list[int] = []
+        visitor = lambda el, role: seen.append(el) or False  # noqa: E731
+        truncated = ax.MacOSAXBridge._walk(
+            bridge, 0, visitor, max_nodes=5, max_depth=50, skip_outline=False
+        )
+        self.assertTrue(truncated)
+        self.assertLessEqual(len(seen), 5)
+        seen.clear()
+        truncated = ax.MacOSAXBridge._walk(
+            bridge, 0, visitor, max_nodes=100, max_depth=50, skip_outline=False
+        )
+        self.assertFalse(truncated)
+        self.assertEqual(len(seen), 12)
+
+    def test_one_shot_polls_converge_across_processes(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261128-120000-persist1"
+        gd.atomic_write_json(client.task_file(tid), self._record(tid))
+
+        def one_poll() -> dict:
+            fresh = self._client(drv)  # a separate process: no in-memory state survives
+            fresh.check_task_once(fresh.load_task(tid), grace_seconds=0.0)
+            return fresh.load_task(tid)
+
+        rec = one_poll()
+        self.assertEqual(rec["status"], "in_flight")
+        self.assertTrue(rec.get("stableSince"))
+        # Backdate the persisted stability window instead of sleeping 4s in a unit test.
+        rec = client.load_task(tid)
+        rec["stableSince"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
+        gd.atomic_write_json(client.task_file(tid), rec)
+        rec = one_poll()
+        self.assertEqual(rec["status"], "completed")
+        self.assertEqual(rec["channel"], "ax_stable")
+        self.assertIn("Prior answer", rec["reply"])
+
+    def test_in_progress_badge_clears_persisted_grace_clock(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = [{"title": "Reviewer", "pinned": False, "badge": "in_progress"}]
+        client = self._client(drv)
+        client.setup()
+        tid = "20261128-120001-grace01"
+        record = self._record(tid)
+        old = (datetime.now(timezone.utc) - timedelta(seconds=600)).isoformat()
+        record.update({"idleSince": old, "stableSince": old, "lastReplyHash": "deadbeef"})
+        gd.atomic_write_json(client.task_file(tid), record)
+        client.check_task_once(record, grace_seconds=0.0)
+        saved = client.load_task(tid)
+        self.assertIsNone(saved.get("idleSince"))
+        self.assertIsNone(saved.get("stableSince"))
+        self.assertIsNone(saved.get("lastReplyHash"))
+
+    def test_truncated_ax_tree_never_completes_on_a_stale_prefix(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        client.setup()
+        tid = "20261128-120002-trunc1"
+        record = self._record(tid)
+        gd.atomic_write_json(client.task_file(tid), record)
+        original = drv.poll_conversation
+
+        def truncated_poll(pid: int) -> dict:
+            info = original(pid)
+            info["truncated"] = True
+            return info
+
+        drv.poll_conversation = truncated_poll  # type: ignore[assignment]
+        saved = client.check_task_once(record, grace_seconds=0.0)
+        self.assertNotEqual(saved["status"], "completed")
+        self.assertEqual(saved.get("lastLookupError"), "ax_tree_truncated")
+
+    def test_create_uses_menubar_when_sidebar_is_hidden(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = []
+        drv.active_title = ""
+        drv.menubar_titles = ["Reviewer"]
+        client = self._client(drv)
+        client.dispatch_task("Reviewer", "hello", create_if_missing=True)
+        self.assertFalse(getattr(drv, "prepared", None), "must not create a duplicate chat")
+        self.assertTrue(drv.submitted)
+        self.assertEqual(drv.submitted[0][0], "Reviewer")
+
+    def test_fresh_chat_aborts_when_another_process_switches_away(self) -> None:
+        class SwitchingDriver(FakeAXDriver):
+            def poll_conversation(self, pid: int) -> dict:
+                if getattr(self, "prepared", None):
+                    self.active_title = "Research"  # another process switched the window
+                return super().poll_conversation(pid)
+
+        drv = SwitchingDriver()
+        client = self._client(drv)
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.dispatch_task("Brand New", "hello", create_if_missing=True)
+        self.assertEqual(ctx.exception.code, "fresh_chat_lost")
+        self.assertFalse(drv.submitted, "a stale fresh_chat must never send into another chat")
 
 
 class TestDefaultWorkspace(unittest.TestCase):

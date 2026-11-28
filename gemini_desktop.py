@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import errno
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -516,7 +517,12 @@ class GeminiDesktopClient:
             return self._ax_driver
         if sys.platform != "darwin":
             raise GeminiCLIError("unsupported_platform", "Gemini.app automation requires macOS.")
-        return gemini_ax.MacOSAXBridge.get_instance()
+        drv = gemini_ax.MacOSAXBridge.get_instance()
+        if drv is None:
+            raise GeminiCLIError(
+                "ax_bridge_unavailable", "Could not initialize the macOS Accessibility bridge."
+            )
+        return drv
 
     def probes(self) -> dict[str, Any]:
         if self._ax_driver is not None and hasattr(self._ax_driver, "probes"):
@@ -550,9 +556,13 @@ class GeminiDesktopClient:
 
     @contextmanager
     def ui_guard(self, drv: Any, pid: int) -> Iterator[None]:
-        """Serialize Gemini UI access and guarantee the app never ends up in the foreground."""
-        with focus_guard(drv, pid):
-            with self.ui_lock():
+        """Serialize Gemini UI access and guarantee the app never ends up in the foreground.
+
+        The lock is taken first: recording the front app and hidden state before waiting for
+        a lock other processes may hold for seconds restores a stale snapshot afterwards.
+        """
+        with self.ui_lock():
+            with focus_guard(drv, pid):
                 yield
 
     def config(self) -> dict[str, Any]:
@@ -632,6 +642,31 @@ class GeminiDesktopClient:
     def resolve_chat_title(self, title: str) -> str:
         titles = self.resolve_chat_titles(title)
         return titles[0] if titles else title
+
+    def _conversation_titles_for_dedupe(self, drv: Any, pid: int) -> set[str]:
+        """Titles that prove a chat already exists: sidebar, live window title, Chats menu fallback.
+
+        Only the recent sidebar window is scanned by default: a full 700+ row walk costs ~15s.
+        Task mode hides the sidebar entirely, so an empty result falls back to the Chats menu
+        instead of concluding that no chat exists.
+        """
+        info = drv.list_conversations(pid, include_menubar=False, max_sidebar=80)
+        titles = {
+            c.get("title")
+            for c in info.get("conversations", [])
+            if isinstance(c, dict) and isinstance(c.get("title"), str) and c.get("title")
+        }
+        current = str(info.get("currentTitle") or "")
+        if current:
+            titles.add(current)
+        if not titles:
+            mb = drv.list_conversations(pid, include_menubar=True, max_sidebar=0)
+            titles |= {
+                c.get("title")
+                for c in mb.get("conversations", [])
+                if isinstance(c, dict) and isinstance(c.get("title"), str) and c.get("title")
+            }
+        return titles
 
     def current_model(self) -> str:
         drv, pid = self.require_ready_gui()
@@ -1122,21 +1157,18 @@ class GeminiDesktopClient:
         drv, pid = self.require_ready_gui()
 
         # Check existence if create_if_missing requested.
-        # Only the recent sidebar window is scanned: a full 700+ row walk costs ~15s, and a
-        # chat old enough to fall outside the top 80 is not one a caller is reusing.
+        # Every title we know for this chat and the live window title count here; an empty
+        # sidebar (Task mode hides it) falls back to the Chats menu. Checking only the
+        # top-80 sidebar titles made every ask --create duplicate the chat.
         fresh_chat = False
         if create_if_missing:
             with self.ui_guard(drv, pid):
                 ok_win, _ = drv.ensure_main_window_silent(pid)
                 if not ok_win:
                     raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
-                conv_info = drv.list_conversations(pid, include_menubar=False, max_sidebar=80)
-                titles = {
-                    c.get("title")
-                    for c in conv_info.get("conversations", [])
-                    if isinstance(c, dict)
-                }
-            if chat_title not in titles:
+                existing = self._conversation_titles_for_dedupe(drv, pid)
+            wanted = set(self.resolve_chat_titles(requested_title)) | {chat_title}
+            if not (wanted & existing):
                 if not rename_on_create:
                     # Submit the real message as the first turn instead of seeding the chat with
                     # its requested title: the seed makes Gemini answer a throwaway prompt, and
@@ -1190,6 +1222,35 @@ class GeminiDesktopClient:
                         chat_title = opened_title
                 poll = drv.poll_conversation(pid)
                 active_title = str(poll.get("window_title") or "")
+                if (
+                    fresh_chat
+                    and active_title
+                    and active_title not in gemini_ax.NEW_CHAT_TITLES
+                    and not self._title_matches(chat_title, active_title, open_reason)
+                ):
+                    # The chat created moments ago is no longer the active window: another
+                    # process switched the UI between creation and submit. Re-open ours by
+                    # its recorded titles; never send the prompt into a stranger.
+                    re_cands = list(
+                        dict.fromkeys([chat_title, *self.resolve_chat_titles(requested_title)])
+                    )
+                    ok_reopen, reopened, reason_reopen = self._open_any_title(drv, pid, re_cands)
+                    if not ok_reopen:
+                        raise GeminiCLIError(
+                            "fresh_chat_lost",
+                            "新建的对话在发送前被其它进程切走，已中止发送以避免串聊。",
+                        )
+                    poll = drv.poll_conversation(pid)
+                    active_title = str(poll.get("window_title") or "")
+                    if (
+                        active_title
+                        and active_title not in gemini_ax.NEW_CHAT_TITLES
+                        and not self._title_matches(chat_title, active_title, reason_reopen)
+                    ):
+                        raise GeminiCLIError(
+                            "fresh_chat_lost",
+                            "新建的对话在发送前被其它进程切走，已中止发送以避免串聊。",
+                        )
                 if fresh_chat:
                     if active_title and active_title not in gemini_ax.NEW_CHAT_TITLES:
                         if active_title != chat_title:
@@ -1392,8 +1453,25 @@ class GeminiDesktopClient:
             state["last_poll_len"] = None
             state["last_poll_text"] = None
             state["saw_activity"] = True
-            if record.get("status") != "in_flight":
-                _persist({"status": "in_flight", "updatedAt": now_iso()})
+            # Clear the persisted clocks as well: a one-shot poll runs in a fresh process,
+            # so a stale idleSince/stableSince left on disk would let the next check skip a
+            # grace window it never actually waited for.
+            if (
+                record.get("status") != "in_flight"
+                or record.get("idleSince")
+                or record.get("stableSince")
+                or record.get("lastReplyHash")
+            ):
+                _persist(
+                    {
+                        "status": "in_flight",
+                        "idleSince": None,
+                        "stableSince": None,
+                        "stableCount": 0,
+                        "lastReplyHash": None,
+                        "updatedAt": now_iso(),
+                    }
+                )
             return record
 
         # Wait grace period after becoming idle (allows outbox write or streaming settle).
@@ -1530,11 +1608,16 @@ class GeminiDesktopClient:
                 record.get("status") != "in_flight"
                 or record.get("lastLookupError")
                 or record.get("idleSince")
+                or record.get("stableSince")
+                or record.get("lastReplyHash")
             ):
                 _persist(
                     {
                         "status": "in_flight",
                         "idleSince": None,
+                        "stableSince": None,
+                        "stableCount": 0,
+                        "lastReplyHash": None,
                         "lastLookupError": None,
                         "updatedAt": now_iso(),
                     }
@@ -1573,21 +1656,28 @@ class GeminiDesktopClient:
                 }
             )
 
-        # Non-sentinel fallback: use fresh monotonic time after AX I/O and require longer
-        # stability (stricter when copy button is absent or in framed mode) to prevent
-        # multi-step pauses from triggering false completions.
-        after_mono = time.monotonic()
-        prev_len = state.get("last_poll_len")
-        prev_text = state.get("last_poll_text")
-        stable_since = state.get("stable_since")
-        stable_count = int(state.get("stable_count") or 0)
-        cur_len = len(reply_text)
+        # Non-sentinel fallback. The stability window is persisted on the record (a hash of
+        # the reply text plus a wall-clock start) so a sequence of one-shot `poll` processes
+        # converges the same way a single `--wait` process does; per-process monotonic time
+        # and in-memory text comparisons reset on every call and never completed a task.
+        if poll.get("truncated"):
+            # The AX walk still ran out of node budget, so the tail of the conversation (the
+            # newest reply and its sentinel) may be missing. Never declare a stale prefix
+            # stable: report the condition and leave the task in flight.
+            return _persist({"lastLookupError": "ax_tree_truncated", "updatedAt": now_iso()})
+        reply_hash = hashlib.sha256(reply_text.encode("utf-8")).hexdigest()
         has_copy = bool(poll.get("has_copy_button"))
-
-        if prev_len == cur_len and prev_text == reply_text and stable_since is not None:
+        stable_since_iso = str(record.get("stableSince") or "")
+        stable_count = int(record.get("stableCount") or 0)
+        same_text = bool(record.get("lastReplyHash")) and record.get("lastReplyHash") == reply_hash
+        if same_text and stable_since_iso:
             stable_count += 1
-            state["stable_count"] = stable_count
-            elapsed_stable = after_mono - float(stable_since)
+            try:
+                since = datetime.fromisoformat(stable_since_iso.replace("Z", "+00:00"))
+                elapsed_stable = (datetime.now(timezone.utc) - since).total_seconds()
+            except ValueError:
+                stable_count = 1
+                elapsed_stable = 0.0
             if raw_mode:
                 min_count = 2 if has_copy else 3
                 min_sec = RAW_STABLE_SEC_WITH_COPY if has_copy else RAW_STABLE_SEC_NO_COPY
@@ -1606,11 +1696,16 @@ class GeminiDesktopClient:
                         "lastLookupError": None,
                     }
                 )
+            _persist({"stableCount": stable_count, "updatedAt": now_iso()})
         else:
-            state["last_poll_len"] = cur_len
-            state["last_poll_text"] = reply_text
-            state["stable_since"] = after_mono
-            state["stable_count"] = 1
+            _persist(
+                {
+                    "stableSince": now_iso(),
+                    "stableCount": 1,
+                    "lastReplyHash": reply_hash,
+                    "updatedAt": now_iso(),
+                }
+            )
 
         return record
 
@@ -1646,11 +1741,19 @@ class GeminiDesktopClient:
             }
             if out_path:
                 raw_out = Path(out_path).expanduser()
+                # Check the parent before resolve(): resolving first turns a symlinked
+                # directory into its target, which silently defeats the no-symlink policy.
+                no_symlink(raw_out.parent)
                 out_p = raw_out.parent.resolve() / raw_out.name
                 atomic_write_bytes(out_p, (result["reply"] + "\n").encode("utf-8"), mode=0o644)
                 result["outFile"] = str(out_p)
             if on_done_cmd:
                 result["onDone"] = self._run_on_done(on_done_cmd, result)
+                if result["onDone"]["exitCode"] != 0:
+                    print(
+                        f"gemini-desktop: warning: --on-done exited {result['onDone']['exitCode']}",
+                        file=sys.stderr,
+                    )
             return EXIT_OK, result
 
         while True:
@@ -1906,6 +2009,7 @@ def cmd_folders(client: GeminiDesktopClient, as_json: bool) -> int:
 
 
 def cmd_model(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
+    client.setup()
     if args.clear_default:
         client.update_config({"defaultModel": None})
         res: dict[str, Any] = {"ok": True, "defaultModel": None, "model": client.current_model()}
@@ -1986,7 +2090,13 @@ def _read_message_arg(args: argparse.Namespace) -> str:
     if msg_arg is not None:
         return msg_arg
     if args.file is not None:
-        return Path(args.file).expanduser().read_text(encoding="utf-8")
+        # Bound the read: dispatch_task's limit check would otherwise run only after a
+        # multi-gigabyte file (or a FIFO) had already been pulled into memory.
+        raw = read_regular_bytes(Path(args.file).expanduser(), DEFAULT_MAX_MESSAGE_BYTES + 1)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise GeminiCLIError("invalid_message", f"--file is not valid UTF-8: {exc}") from exc
     return sys.stdin.read()
 
 
@@ -2133,7 +2243,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_chats = sub.add_parser("chats", help="List conversations in Gemini.app sidebar")
-    p_chats.add_argument("--all", action="store_true", help="Also scan Gemini menu bar history (slower on large accounts)")
+    p_chats.add_argument("--all", action="store_true", help="Scan full history (default listing stops at 100 recent chats; --all also reads menu bar history and is slower on large accounts)")
     p_chats.add_argument("--json", action="store_true", help="Output machine-readable JSON")
 
     p_folders = sub.add_parser("folders", help="List bookmarked folders visible in Gemini.app")

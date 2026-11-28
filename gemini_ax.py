@@ -63,6 +63,21 @@ CHROME_TEXTS = frozenset({
     "Gemini",
 })
 
+
+def is_chrome_text(text: str) -> bool:
+    """True for UI chrome or the empty-chat greeting, which must never enter the transcript.
+
+    The greeting is matched by its full signature on purpose: filtering every line that
+    starts with "Hi " silently dropped legitimate reply paragraphs such as "Hi Alice,".
+    """
+    return (
+        not text
+        or text in CHROME_TEXTS
+        or text.endswith("，想聊点什么？")
+        or "what’s on your mind?" in text
+        or "what's on your mind?" in text
+    )
+
 CONFIRMATION_CARD_IDS = (
     "ActionCardRemyConfirmationCard",
     "ActionCardRemyElicitationCard",
@@ -208,6 +223,9 @@ def _ns_objc() -> dict[str, Any]:
         _NS_CACHE["ws"] = _NS_CACHE["send_ptr"](
             objc.objc_getClass(b"NSWorkspace"), objc.sel_registerName(b"sharedWorkspace")
         )
+        # runningApplicationWithProcessIdentifier: is a *class* method on NSRunningApplication,
+        # not an NSWorkspace instance method; sending it to the workspace raises NSInvalidArgumentException.
+        _NS_CACHE["cls_running"] = objc.objc_getClass(b"NSRunningApplication")
         _NS_CACHE["sel_front"] = objc.sel_registerName(b"frontmostApplication")
         _NS_CACHE["sel_pid"] = objc.sel_registerName(b"processIdentifier")
         _NS_CACHE["sel_by_pid"] = objc.sel_registerName(b"runningApplicationWithProcessIdentifier:")
@@ -229,7 +247,7 @@ def activate_pid(pid: int) -> bool:
     """Bring one application forward without System Events (fast, no automation permission)."""
     try:
         c = _ns_objc()
-        app = c["send_ptr_int"](c["ws"], c["sel_by_pid"], int(pid))
+        app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], int(pid))
         if not app:
             return False
         return bool(c["send_bool3"](app, c["sel_activate"], True))
@@ -598,20 +616,29 @@ class MacOSAXBridge:
         max_depth: int | None = None,
         max_nodes: int | None = None,
         prune_roles: tuple[str, ...] = (),
-    ) -> None:
+    ) -> bool:
         """Walk the AX tree depth-first.
 
         A False return from visitor means "keep descending", not "skip this subtree";
         callers that need to exclude a subtree pass its role in prune_roles.
+
+        Returns True when the node budget ran out before the whole tree was visited. Long
+        conversations can exhaust it in the history region before reaching the newest reply,
+        so callers that must see the tail have to retry with a larger budget instead of
+        silently treating a truncated walk as the whole window.
         """
         visited = 0
+        truncated = False
         depth_limit = self._MAX_DEPTH if max_depth is None else max_depth
         node_limit = self._MAX_NODES if max_nodes is None else max_nodes
         arr_tid = self.cf.CFArrayGetTypeID()
 
         def _rec(el: int, depth: int) -> bool:
-            nonlocal visited
-            if depth > depth_limit or visited >= node_limit:
+            nonlocal visited, truncated
+            if depth > depth_limit:
+                return False
+            if visited >= node_limit:
+                truncated = True
                 return False
             visited += 1
             role = self._get_str(el, "AXRole")
@@ -629,7 +656,10 @@ class MacOSAXBridge:
                         # Long conversations put the newest reply last, so a fixed
                         # per-level cap silently hides it; bound the walk by the
                         # remaining global node budget instead.
-                        for idx in range(min(n, max(node_limit - visited, 1))):
+                        for idx in range(n):
+                            if visited >= node_limit:
+                                truncated = True
+                                break
                             child = int(self.cf.CFArrayGetValueAtIndex(ch_ref, idx))
                             if _rec(child, depth + 1):
                                 return True
@@ -638,6 +668,7 @@ class MacOSAXBridge:
             return False
 
         _rec(root_el, 0)
+        return truncated
 
     def _find_element(
         self,
@@ -1376,6 +1407,9 @@ class MacOSAXBridge:
         """
         if not prompt_text or not prompt_text.strip():
             return False, "empty_prompt"
+        # AppKit stores a text view's value with LF line endings. A CRLF prompt would fail
+        # the read-back verification below and leave the text sitting in the composer.
+        prompt_text = prompt_text.replace("\r\n", "\n").replace("\r", "\n")
         app_el = self._app_el(pid)
         try:
             win = self._find_main_window(app_el)
@@ -2045,6 +2079,7 @@ class MacOSAXBridge:
                     "has_copy_button": False,
                     "chunks": [],
                     "text": "",
+                    "truncated": False,
                 }
             win_title = normalize_window_title(self._get_str(win, "AXTitle"))
             busy = False
@@ -2102,14 +2137,7 @@ class MacOSAXBridge:
                     else:
                         val = ax_val or desc or title
                     val_s = (val or "").strip()
-                    if (
-                        val_s
-                        and val_s not in CHROME_TEXTS
-                        and not val_s.endswith("，想聊点什么？")
-                        and not val_s.startswith("Hi ")
-                        and "what’s on your mind?" not in val_s
-                        and "what's on your mind?" not in val_s
-                    ):
+                    if not is_chrome_text(val_s):
                         if "Generating your response" in val_s or "正在生成回答" in val_s:
                             busy = True
                         if not chunks or chunks[-1] != val_s:
@@ -2117,7 +2145,22 @@ class MacOSAXBridge:
                 return False
 
             try:
-                self._walk(win, _visit, skip_outline=True, prune_roles=pruned)
+                truncated = self._walk(win, _visit, skip_outline=True, prune_roles=pruned)
+                if truncated:
+                    # Long conversations spend the whole node budget on history before the
+                    # newest reply is reached. Retry once with a larger budget instead of
+                    # returning a silently truncated transcript.
+                    busy = False
+                    has_copy = False
+                    confirmation_card = None
+                    chunks.clear()
+                    truncated = self._walk(
+                        win,
+                        _visit,
+                        skip_outline=True,
+                        prune_roles=pruned,
+                        max_nodes=max(self._MAX_NODES * 5, 20000),
+                    )
             finally:
                 self.cf.CFRelease(win)
 
@@ -2129,6 +2172,7 @@ class MacOSAXBridge:
                 "has_copy_button": has_copy,
                 "chunks": chunks,
                 "text": "\n".join(chunks),
+                "truncated": truncated,
             }
         finally:
             self.cf.CFRelease(app_el)

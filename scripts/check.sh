@@ -8,7 +8,7 @@ python3 -B -m py_compile gemini_ax.py gemini_desktop.py tests/test_gemini_deskto
 bash -n bin/gemini-desktop
 
 if command -v mypy >/dev/null 2>&1; then
-  mypy --ignore-missing-imports --follow-imports=silent gemini_desktop.py
+  mypy --ignore-missing-imports --follow-imports=silent gemini_desktop.py gemini_ax.py
 fi
 
 python3 -B -m unittest discover -s tests -v
