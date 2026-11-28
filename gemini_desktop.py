@@ -27,7 +27,7 @@ import stat
 import subprocess
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -204,7 +204,12 @@ def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> None:
         raise GeminiCLIError("write_failed", f"Could not create a temporary file next to {path}: {exc}") from exc
     try:
         try:
-            os.write(fd, payload)
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -926,6 +931,7 @@ class GeminiDesktopClient:
         *,
         base_record: dict[str, Any] | None = None,
         preserve_completed: bool = True,
+        guard: Callable[[dict[str, Any]], bool] | None = None,
     ) -> dict[str, Any]:
         """Atomically read-modify-write a task record under a per-task cross-process lock."""
         path = self.task_file(task_id)
@@ -940,6 +946,8 @@ class GeminiDesktopClient:
                     current = {}
             if not current and base_record is not None:
                 current = dict(base_record)
+            if guard is not None and not guard(current):
+                return current
             if (
                 preserve_completed
                 and current.get("status") == "completed"
@@ -1052,6 +1060,18 @@ class GeminiDesktopClient:
                 entry["action"] = "skip"
                 entry["reason"] = "outbox_pending"
             elif apply and entry["action"] == "abandon":
+                def _still_stale(current: dict[str, Any], _cutoff: float = older_than_s) -> bool:
+                    # Re-check under the record lock: a concurrent poll may have refreshed
+                    # updatedAt or raised the task to needs_attention since our first read.
+                    if current.get("status") != "in_flight":
+                        return False
+                    stamp2 = current.get("updatedAt") or current.get("createdAt")
+                    try:
+                        when2 = datetime.fromisoformat(str(stamp2).replace("Z", "+00:00"))
+                    except (TypeError, ValueError):
+                        return True
+                    return (datetime.now(timezone.utc) - when2).total_seconds() >= _cutoff
+
                 self.update_task(
                     tid,
                     {
@@ -1062,6 +1082,7 @@ class GeminiDesktopClient:
                         "updatedAt": now_iso(),
                     },
                     base_record=rec,
+                    guard=_still_stale,
                 )
             out.append(entry)
         return out
@@ -1135,7 +1156,9 @@ class GeminiDesktopClient:
             # Async dispatch returned before Gemini named the chat; keep addressing it by the
             # requested title and let the next poll record the real one.
             final_title = clean_title
-        elif not rename:
+        elif final_title and final_title != clean_title:
+            # Covers a normal auto title and a requested rename that degraded back to the
+            # auto title; either way the requested name must stay addressable.
             self.save_alias_safe(clean_title, final_title)
         return {
             "ok": True,
@@ -1222,17 +1245,33 @@ class GeminiDesktopClient:
             return False
         return (datetime.now(timezone.utc) - ts).total_seconds() <= window_sec
 
-    def _newest_sidebar_title(self, drv: Any, pid: int, limit: int = 8) -> str:
-        """Title of the most recent unpinned chat.
+    def _recent_chat_titles(self, drv: Any, pid: int, limit: int = 5) -> list[str]:
+        """Recent unpinned chat titles, falling back to the Chats menu in Task mode.
 
-        Pinned chats stay at the top of the sidebar forever, so the first row is not the
-        newest one; the chat dispatched moments ago is the first row after the pinned block.
+        Pinned chats stay at the top of the sidebar forever, so the newest chat is the first
+        row after the pinned block. Several titles are returned because concurrent
+        --no-wait dispatches put a renamed chat at row 2 or 3, not always row 1.
         """
-        info = drv.list_conversations(pid, include_menubar=False, max_sidebar=limit)
-        for c in info.get("conversations", []):
-            if isinstance(c, dict) and c.get("title") and not c.get("pinned"):
-                return str(c["title"])
-        return ""
+        info = drv.list_conversations(pid, include_menubar=False, max_sidebar=max(limit * 2, 8))
+        titles = [
+            str(c["title"])
+            for c in info.get("conversations", [])
+            if isinstance(c, dict) and c.get("title") and not c.get("pinned")
+        ]
+        if not titles:
+            mb = drv.list_conversations(pid, include_menubar=True, max_sidebar=0)
+            titles = [
+                str(c["title"])
+                for c in mb.get("conversations", [])
+                if isinstance(c, dict) and c.get("title")
+            ]
+        out: list[str] = []
+        for title in titles:
+            if title not in out:
+                out.append(title)
+            if len(out) >= limit:
+                break
+        return out
 
     def open_chat(self, chat_title: str) -> dict[str, Any]:
         self.setup()
@@ -1827,41 +1866,43 @@ class GeminiDesktopClient:
                 # For freshly dispatched tasks whose recorded auto-title has already vanished
                 # from the top of the sidebar (Gemini rewrote it), probe the newest unpinned
                 # row first so we don't burn 15s+ per stale title on full sidebar/search scans.
-                tried_newest = False
+                tried_recent = False
+
+                def _probe_recent_titles() -> None:
+                    nonlocal tried_recent, ok_open, open_reason, probe, candidates
+                    tried_recent = True
+                    for recent in self._recent_chat_titles(drv, pid, limit=5):
+                        if _title_is_candidate(recent):
+                            continue
+                        ok_try, _, reason_try = self._open_any_title(drv, pid, [recent])
+                        if not ok_try:
+                            continue
+                        cand_probe = drv.poll_conversation(pid)
+                        # Adopt a chat only if its body really carries this task's dispatch
+                        # marker; otherwise the fallback could silently address a stranger.
+                        if tid in str(cand_probe.get("text") or ""):
+                            ok_open = True
+                            open_reason = reason_try
+                            probe = cand_probe
+                            self.save_alias_safe(
+                                str(record.get("requestedChat") or chat_title), recent
+                            )
+                            candidates = [recent, *candidates]
+                            return
+
                 if (
                     sidebar_ok
                     and self._is_fresh_task(record)
                     and not any(_title_is_candidate(t) for t in sidebar_titles)
                     and not _title_is_candidate(current_win_title)
                 ):
-                    newest = self._newest_sidebar_title(drv, pid)
-                    if newest and not _title_is_candidate(newest):
-                        tried_newest = True
-                        ok_try, _, reason_try = self._open_any_title(drv, pid, [newest])
-                        if ok_try:
-                            cand_probe = drv.poll_conversation(pid)
-                            if tid in str(cand_probe.get("text") or ""):
-                                ok_open, open_reason = True, reason_try
-                                probe = cand_probe
-                                self.save_alias_safe(str(record.get("requestedChat") or chat_title), newest)
-                                candidates = [newest, *candidates]
+                    # The recorded title vanished (Gemini rewrote it). Concurrent dispatches
+                    # can push our chat to row 2+, so probe several recent titles.
+                    _probe_recent_titles()
                 if not ok_open:
                     ok_open, _, open_reason = self._open_any_title(drv, pid, candidates)
-                if not ok_open and not tried_newest and self._is_fresh_task(record):
-                    # Gemini renames a chat after its first reply, so a title recorded at dispatch
-                    # time can vanish. The chat dispatched moments ago is the first unpinned row.
-                    newest = self._newest_sidebar_title(drv, pid)
-                    if newest and not _title_is_candidate(newest):
-                        ok_try, _, reason_try = self._open_any_title(drv, pid, [newest])
-                        if ok_try:
-                            cand_probe = drv.poll_conversation(pid)
-                            # Adopt this chat only if it really holds this task's dispatch marker;
-                            # otherwise the fallback could silently address the wrong conversation.
-                            if tid in str(cand_probe.get("text") or ""):
-                                ok_open, open_reason = True, reason_try
-                                probe = cand_probe
-                                self.save_alias_safe(str(record.get("requestedChat") or chat_title), newest)
-                                candidates = [newest, *candidates]
+                if not ok_open and not tried_recent and self._is_fresh_task(record):
+                    _probe_recent_titles()
                 if ok_open:
                     poll = probe if probe is not None else drv.poll_conversation(pid)
 
@@ -1977,7 +2018,11 @@ class GeminiDesktopClient:
             # Without our dispatch echo on screen, a shrunken transcript may just be the old
             # conversation. With it, virtualization removed old rows and the new reply is real;
             # the stability window below decides completion.
-            return record
+            if not raw_mode:
+                return record
+            base_blob = "\n".join(str(c) for c in (record.get("baselineChunks") or []))
+            if not reply_text.strip() or reply_text.strip() in base_blob:
+                return record
 
         # Explicit DONE sentinel with not-busy state is authoritative on both one-shot and --wait.
         if has_sentinel:
@@ -2557,6 +2602,8 @@ def cmd_poll(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
         "channel": rec.get("channel"),
         "reply": rec.get("reply"),
     }
+    if status == "needs_attention":
+        res["confirmationCard"] = rec.get("confirmationCard")
     if status != "completed" and rec.get("lastLookupError"):
         res["lastLookupError"] = rec.get("lastLookupError")
         res["lastSeenTitles"] = rec.get("lastSeenTitles") or []

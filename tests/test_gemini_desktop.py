@@ -1377,6 +1377,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         self.menu_ok = menu_ok
         self.after_title = after_title
         self.pressed = False
+        self.pressed_els: list[int] = []
         self.menu_calls = 0
         self.search_calls = 0
         self.cf = types.SimpleNamespace(
@@ -1414,6 +1415,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
         self.pressed = True
+        self.pressed_els.append(el)
         return -25205
 
     def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:  # type: ignore[override]
@@ -1983,3 +1985,191 @@ class TestR6Regressions(unittest.TestCase):
         ok, reason = bridge.prepare_new_task_conversation(4242)
         self.assertTrue(ok, reason)
         self.assertEqual(bridge.calls, ["ensure", "assert", "new_chat", "task_mode"])
+
+
+class _RenameFallbackDriver(FakeAXDriver):
+    def create_task_conversation(
+        self,
+        pid: int,
+        target_title: str,
+        init_prompt: str,
+        workspace_path: str | None = None,
+        workspace_required: bool = True,
+        wait_s: float = 35.0,
+        rename: bool = True,
+        wait_for_reply: bool = True,
+        title_settle: float = 6.0,
+    ) -> tuple[bool, str, str]:
+        self.conversations.append({"title": "Auto Title", "pinned": False, "badge": None})
+        self.active_title = "Auto Title"
+        return True, "Auto Title", "auto_titled"
+
+
+class TestR7Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, chat: str) -> dict:
+        return {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat,
+            "requestedChat": chat,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+
+    def test_ellipsized_rows_are_only_pressed_when_unique_and_never_before_exact(self) -> None:
+        full = "Very long conversation title that continues"
+        truncated = "Very long conversation title…"
+        ambiguous = _OpenStub(
+            has_sidebar=True,
+            rows=[truncated, truncated],
+            menu_ok=False,
+            after_title=full,
+        )
+        ambiguous.open_conversation(1, full, deep=True)
+        self.assertFalse(ambiguous.pressed, "two truncated rows must not be guessed between")
+
+        preempt = _OpenStub(
+            has_sidebar=True,
+            rows=["Exact Targ…", "Exact Target"],
+            menu_ok=False,
+            after_title="Exact Target",
+        )
+        ok, method = preempt.open_conversation(1, "Exact Target", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(preempt.pressed_els, [101], "the exact row must be pressed, not the ellipsized one")
+
+    def test_concurrent_create_fallback_probes_several_recent_titles(self) -> None:
+        tid = "20261128-170000-aaaaaa"
+        renamed = "Task One Renamed"
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": "Task Two", "pinned": False, "badge": None},
+            {"title": renamed, "pinned": False, "badge": None},
+        ]
+        drv.active_title = "Other chat"
+        drv.poll_states["Task Two"] = [{
+            "has_window": True, "window_title": "Task Two", "busy": False,
+            "confirmation_card": None, "has_copy_button": True,
+            "chunks": ["unrelated"], "text": "unrelated", "truncated": False,
+        }]
+        drv.poll_states[renamed] = [{
+            "has_window": True, "window_title": renamed, "busy": True,
+            "confirmation_card": None, "has_copy_button": True,
+            "chunks": [tid], "text": tid, "truncated": False,
+        }]
+        client = self._client(drv)
+        client.setup()
+        rec = self._record(tid, "Old Recorded Title")
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertIsNone(out.get("lastLookupError"))
+        self.assertEqual(out.get("chat"), renamed)
+        self.assertEqual(drv.active_title, renamed)
+
+    def test_task_mode_fallback_uses_the_chats_menu(self) -> None:
+        tid = "20261128-170000-bbbbbb"
+        renamed = "Task One Renamed"
+        drv = FakeAXDriver()
+        drv.conversations = []
+        drv.menubar_titles = [renamed]
+        drv.active_title = "Other chat"
+        drv.poll_states[renamed] = [{
+            "has_window": True, "window_title": renamed, "busy": True,
+            "confirmation_card": None, "has_copy_button": True,
+            "chunks": [tid], "text": tid, "truncated": False,
+        }]
+        client = self._client(drv)
+        client.setup()
+        out = client.check_task_once(self._record(tid, "Old Recorded Title"), grace_seconds=0.0)
+        self.assertIsNone(out.get("lastLookupError"))
+        self.assertEqual(drv.active_title, renamed)
+
+    def test_short_historical_node_mentioning_the_banner_is_not_busy(self) -> None:
+        bridge = _PollStub("Named chat", [(10, "AXStaticText")], {(10, "AXValue"): "正在生成回答 状态检查"})
+        self.assertFalse(bridge.poll_conversation(1)["busy"])
+        exact = _PollStub("Named chat", [(10, "AXStaticText")], {(10, "AXValue"): "正在生成回答"})
+        self.assertTrue(exact.poll_conversation(1)["busy"])
+
+    def test_atomic_write_handles_short_writes(self) -> None:
+        path = Path(self.tmp.name) / "payload.bin"
+        real_write = gd.os.write
+
+        def partial_write(fd: int, data) -> int:
+            return real_write(fd, bytes(data)[:3])
+
+        with patch.object(gd.os, "write", side_effect=partial_write):
+            gd.atomic_write_bytes(path, b"hello world")
+        self.assertEqual(path.read_bytes(), b"hello world")
+
+    def test_degraded_rename_still_saves_the_alias(self) -> None:
+        ret = gd.GeminiDesktopClient
+        with tempfile.TemporaryDirectory() as tmp:
+            drv = _RenameFallbackDriver()
+            client = gd.GeminiDesktopClient(state_dir=Path(tmp) / "state", ax_driver=drv)
+            res = client.create_chat("Requested Title", rename=True, wait_for_reply=False)
+            self.assertEqual(res["chat"], "Auto Title")
+            self.assertEqual(client.aliases().get("Requested Title"), ["Auto Title"])
+
+    def test_raw_mode_short_new_reply_starts_the_stability_window(self) -> None:
+        drv = FakeAXDriver()
+        tid = "20261128-170000-cccccc"
+        drv.active_title = "Reviewer"
+        drv.poll_states["Reviewer"] = [{
+            "has_window": True, "window_title": "Reviewer", "busy": False,
+            "confirmation_card": None, "has_copy_button": True,
+            "chunks": ["hi", "2"], "text": "hi2", "truncated": False,
+        }]
+        client = self._client(drv)
+        client.setup()
+        rec = self._record(tid, "Reviewer")
+        rec.update({"rawMode": True, "sentMessage": "hi", "baselineTextLen": 5000})
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertTrue(out.get("lastReplyHash"), "a short raw reply must reach the stability window")
+
+    def test_update_task_guard_blocks_a_stale_abandon(self) -> None:
+        client = self._client()
+        client.setup()
+        tid = "20261128-170000-dddddd"
+        gd.atomic_write_json(client.task_file(tid), self._record(tid, "Reviewer"))
+        out = client.update_task(
+            tid, {"status": "abandoned"}, guard=lambda current: False
+        )
+        self.assertEqual(out.get("status"), "in_flight")
+        self.assertEqual(client.load_task(tid).get("status"), "in_flight")
+
+    def test_single_poll_json_exposes_confirmation_card(self) -> None:
+        drv = FakeAXDriver()
+        tid = "20261128-170000-eeeeee"
+        drv.active_title = "Reviewer"
+        drv.poll_states["Reviewer"] = [{
+            "has_window": True, "window_title": "Reviewer", "busy": False,
+            "confirmation_card": "ActionCardRemyConfirmationCard",
+            "has_copy_button": False, "chunks": [], "text": "", "truncated": False,
+        }]
+        client = self._client(drv)
+        client.setup()
+        gd.atomic_write_json(client.task_file(tid), self._record(tid, "Reviewer"))
+        out = io.StringIO()
+        args = type("Args", (), {
+            "task_id": tid, "wait": False, "json": True, "grace": 2.0,
+            "max_bytes": gd.DEFAULT_MAX_MESSAGE_BYTES,
+            "max_lines": gd.DEFAULT_MAX_MESSAGE_LINES,
+            "out": None, "on_done": None, "wait_attention": False,
+        })()
+        with patch("sys.stdout", out):
+            code = gd.cmd_poll(client, args)
+        self.assertEqual(code, gd.EXIT_NEEDS_ATTENTION)
+        self.assertIn('"confirmationCard": "ActionCardRemyConfirmationCard"', out.getvalue())

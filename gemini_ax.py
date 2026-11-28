@@ -64,16 +64,27 @@ CHROME_TEXTS = frozenset({
 })
 
 
-def is_generating_status(text: str) -> bool:
-    """True for the short status node Gemini shows while generating.
+_GENERATING_STATUS_TEXTS = frozenset(
+    {
+        "generating your response",
+        "generating your response…",
+        "generating your response...",
+        "正在生成回答",
+        "正在生成回答…",
+        "正在生成回答...",
+    }
+)
 
-    This must never look at long transcript text: a reply that merely quotes the banner
-    (an audit report about this very check, for instance) used to pin the task busy until
-    the 600s timeout even though its DONE sentinel was already on screen.
+
+def is_generating_status(text: str) -> bool:
+    """True only when the node itself is the generation status banner.
+
+    Substring matching pinned any short historical node that merely mentions the phrase
+    (an audit reply does that) and kept busy=True until the timeout, even with the DONE
+    sentinel on screen. The stop button remains the primary busy signal; this exact-text
+    check only covers the banner itself.
     """
-    if not text or len(text) > 100:
-        return False
-    return "Generating your response" in text or "正在生成回答" in text
+    return (text or "").strip().lower() in _GENERATING_STATUS_TEXTS
 
 
 def is_chrome_text(text: str, *, allow_greeting: bool = True) -> bool:
@@ -1528,38 +1539,40 @@ class MacOSAXBridge:
                         def _try_press_in_batch(
                             batch: list[tuple[int, dict[str, Any]]],
                         ) -> str:
-                            for btn, parsed in batch:
-                                row_title = parsed["title"]
-                                if (
-                                    row_title == target
-                                    or titles_equal(row_title, target)
-                                    or titles_ellipsis_match(row_title, target)
-                                ):
-                                    # Either side can be ellipsized: Gemini truncates long
-                                    # sidebar rows, and callers may paste that truncated label
-                                    # straight back from `chats`. A prefix only counts when it
-                                    # was not already on screen before the press.
-                                    stem = ""
-                                    for cand in (row_title, target):
-                                        if cand.endswith(("…", "...")):
-                                            s = normalize_title_text(cand).rstrip("….").strip()
-                                            if len(s) >= 10:
-                                                stem = s
-                                                break
-                                    if _press_and_verify(btn, stem):
-                                        return "sidebar_ellipsis" if stem else "sidebar"
-                                    return ""
-                            # Only match truncated rows when SwiftUI explicitly rendered an ellipsis
-                            # and the stem uniquely identifies a single row in the batch.
+                            def _stem(row_title: str) -> str:
+                                # Either side can be ellipsized: Gemini truncates long
+                                # sidebar rows, and callers may paste that truncated label
+                                # straight back from `chats`.
+                                for cand in (row_title, target):
+                                    if cand.endswith(("…", "...")):
+                                        s = normalize_title_text(cand).rstrip("….").strip()
+                                        if len(s) >= 10:
+                                            return s
+                                return ""
+
+                            exact_hits: list[tuple[int, str]] = []
                             ellipsis_hits: list[tuple[int, str]] = []
                             for btn, parsed in batch:
-                                t = parsed["title"]
-                                if t.endswith(("…", "...")):
-                                    stem = t.rstrip("….").strip()
-                                    if len(stem) >= 10 and target.startswith(stem):
-                                        ellipsis_hits.append((btn, stem))
+                                row_title = parsed["title"]
+                                if row_title == target or titles_equal(row_title, target):
+                                    exact_hits.append((btn, row_title))
+                                elif titles_ellipsis_match(row_title, target):
+                                    ellipsis_hits.append((btn, row_title))
+
+                            # Exact labels always win, and a failed press must not abort the
+                            # scan before later exact hits: an ellipsized row that merely
+                            # shares the prefix must never preempt the real match.
+                            for btn, row_title in exact_hits:
+                                stem = _stem(row_title)
+                                if _press_and_verify(btn, stem):
+                                    return "sidebar_ellipsis" if stem else "sidebar"
+
+                            # Truncated labels are only safe when the batch holds exactly one
+                            # candidate; two chats sharing a stem cannot be told apart.
                             if len(ellipsis_hits) == 1:
-                                if _press_and_verify(ellipsis_hits[0][0], ellipsis_hits[0][1]):
+                                if _press_and_verify(
+                                    ellipsis_hits[0][0], _stem(ellipsis_hits[0][1])
+                                ):
                                     return "sidebar_ellipsis"
                             return ""
 
@@ -2160,7 +2173,12 @@ class MacOSAXBridge:
                         btns = self._iter_sidebar_buttons(outline, max_items=max_items)
                         try:
                             for btn, parsed in btns:
-                                if parsed["title"] == current_title:
+                                row_title = parsed["title"]
+                                if (
+                                    row_title == current_title
+                                    or titles_equal(row_title, current_title)
+                                    or titles_ellipsis_match(row_title, current_title)
+                                ):
                                     self.cf.CFRetain(btn)
                                     return btn
                         finally:
