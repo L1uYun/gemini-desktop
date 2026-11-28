@@ -881,6 +881,8 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertFalse(ax.is_chrome_text("Hi Alice,"))
         self.assertFalse(ax.is_chrome_text("Hi team, please review the draft."))
         self.assertTrue(ax.is_chrome_text("Hi, what's on your mind?"))
+        # A long reply that quotes the banner phrase is content, not chrome.
+        self.assertFalse(ax.is_chrome_text("报告正文。" * 100 + " what's on your mind?"))
 
     def test_walk_reports_budget_truncation(self) -> None:
         ax = gd.gemini_ax

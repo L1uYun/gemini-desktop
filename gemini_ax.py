@@ -69,11 +69,16 @@ def is_chrome_text(text: str) -> bool:
 
     The greeting is matched by its full signature on purpose: filtering every line that
     starts with "Hi " silently dropped legitimate reply paragraphs such as "Hi Alice,".
+    The greeting phrases only count in short text: a long reply that merely quotes them
+    (an audit report discussing this very filter, for instance) is content, and dropping
+    it loses the DONE sentinel with it.
     """
+    if not text or text in CHROME_TEXTS:
+        return True
+    if len(text) > 200:
+        return False
     return (
-        not text
-        or text in CHROME_TEXTS
-        or text.endswith("，想聊点什么？")
+        text.endswith("，想聊点什么？")
         or "what’s on your mind?" in text
         or "what's on your mind?" in text
     )
