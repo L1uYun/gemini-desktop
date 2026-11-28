@@ -64,6 +64,18 @@ CHROME_TEXTS = frozenset({
 })
 
 
+def is_generating_status(text: str) -> bool:
+    """True for the short status node Gemini shows while generating.
+
+    This must never look at long transcript text: a reply that merely quotes the banner
+    (an audit report about this very check, for instance) used to pin the task busy until
+    the 600s timeout even though its DONE sentinel was already on screen.
+    """
+    if not text or len(text) > 100:
+        return False
+    return "Generating your response" in text or "正在生成回答" in text
+
+
 def is_chrome_text(text: str) -> bool:
     """True for UI chrome or the empty-chat greeting, which must never enter the transcript.
 
@@ -2281,8 +2293,7 @@ class MacOSAXBridge:
                 elif role in ("AXStaticText", "AXWebArea"):
                     extract_text = True
                 elif role == "AXGroup":
-                    val = self._get_str(el, "AXValue")
-                    if val and ("Generating your response" in val or "正在生成回答" in val):
+                    if is_generating_status(self._get_str(el, "AXValue")):
                         busy = True
 
                 if extract_text:
@@ -2293,7 +2304,7 @@ class MacOSAXBridge:
                         val = ax_val or desc or title
                     val_s = (val or "").strip()
                     if not is_chrome_text(val_s):
-                        if "Generating your response" in val_s or "正在生成回答" in val_s:
+                        if is_generating_status(val_s):
                             busy = True
                         if not chunks or chunks[-1] != val_s:
                             chunks.append(val_s)
