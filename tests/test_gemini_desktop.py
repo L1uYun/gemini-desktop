@@ -1369,8 +1369,10 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         rows: list[str] | None = None,
         menu_ok: bool = True,
         after_title: str = "",
+        initial_title: str = "Some other chat",
     ) -> None:
         self.has_sidebar = has_sidebar
+        self.initial_title = initial_title
         self.rows = rows or []
         self.menu_ok = menu_ok
         self.after_title = after_title
@@ -1402,7 +1404,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         return True, "ok"
 
     def get_window_title(self, pid: int):  # type: ignore[override]
-        return self.after_title if self.pressed else "Some other chat"
+        return self.after_title if self.pressed else self.initial_title
 
     def _ensure_sidebar_open(self, pid: int, win: int):  # type: ignore[override]
         return 3 if self.has_sidebar else None
@@ -1809,3 +1811,175 @@ class TestR5Regressions(unittest.TestCase):
         full = "A very long conversation title that continues"
         bridge = _MenuStub(full)
         self.assertTrue(bridge._press_menubar_conversation(1, 2, "A very long conversation title…"))
+
+
+class _MenuOpenStub(_OpenStub):
+    """Task-mode open where the Chats menu switches to a full title while the target is truncated."""
+
+    def __init__(self, full_title: str) -> None:
+        super().__init__(has_sidebar=False, menu_ok=True)
+        self.full_title = full_title
+
+    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:  # type: ignore[override]
+        self.menu_calls += 1
+        self.pressed = True
+        self.after_title = self.full_title
+        return True
+
+
+class _PrepareOrderStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def is_hidden(self, pid: int) -> bool:  # type: ignore[override]
+        return False
+
+    def ensure_main_window_silent(self, pid: int):  # type: ignore[override]
+        self.calls.append("ensure")
+        return True, False
+
+    def _assert_safe_to_show_window(self, pid: int):  # type: ignore[override]
+        self.calls.append("assert")
+        return True, "ok"
+
+    def press_new_chat(self, pid: int, timeout_s: float = 2.0, allow_menu: bool = True) -> bool:  # type: ignore[override]
+        self.calls.append("new_chat")
+        return True
+
+    def ensure_task_mode(self, pid: int, timeout_s: float = 1.5) -> bool:  # type: ignore[override]
+        self.calls.append("task_mode")
+        return True
+
+
+class TestR6Regressions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_truncated_title_opened_from_the_chats_menu_passes_verification(self) -> None:
+        full = "A very long conversation title that continues"
+        bridge = _MenuOpenStub(full)
+        ok, method = bridge.open_conversation(1, "A very long conversation title…", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "menubar")
+        self.assertTrue(
+            gd.GeminiDesktopClient._title_matches(
+                "A very long conversation title…", full, "menubar"
+            )
+        )
+
+    def test_truncated_title_for_the_already_open_chat_is_recognized(self) -> None:
+        full = "A very long conversation title that continues"
+        bridge = _OpenStub(has_sidebar=True, initial_title=full)
+        ok, method = bridge.open_conversation(1, "A very long conversation title…", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "already_open_ellipsis")
+
+    def test_alias_save_failure_does_not_abort_a_created_task(self) -> None:
+        client = self._client()
+        client.setup()
+        (self.state_dir / "aliases.json").write_text("{broken", encoding="utf-8")
+        record = client.dispatch_task("Brand New", "hello", create_if_missing=True)
+        self.assertTrue(record.get("taskId"))
+        self.assertTrue(client.load_task(record["taskId"]))
+
+    def test_wait_for_task_picks_up_a_completion_written_by_another_process(self) -> None:
+        tid = "20261128-160000-aaaaaa"
+        client = self._client()
+        client.setup()
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Reviewer",
+            "requestedChat": "Reviewer",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        other = self._client()
+
+        class CompletingDriver(FakeAXDriver):
+            done = False
+
+            def poll_conversation(self, pid: int) -> dict:
+                if not self.done:
+                    self.done = True
+                    other.update_task(
+                        tid,
+                        {
+                            "status": "completed",
+                            "channel": "outbox_json",
+                            "reply": "from another process",
+                            "completedAt": gd.now_iso(),
+                            "updatedAt": gd.now_iso(),
+                        },
+                    )
+                return super().poll_conversation(pid)
+
+        drv = CompletingDriver()
+        drv.active_title = "Reviewer"
+        client = self._client(drv)
+        started = time.monotonic()
+        code, res = client.wait_for_task(
+            tid, timeout=10.0, poll_interval=0.05, grace_seconds=0.0
+        )
+        self.assertLess(time.monotonic() - started, 4.0, "must not wait for the deadline")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res.get("reply"), "from another process")
+
+    def test_fresh_create_uses_the_requested_title_not_a_stale_alias(self) -> None:
+        client = self._client()
+        client.setup()
+        gd.atomic_write_json(
+            self.state_dir / "aliases.json",
+            {"My Review": ["Old Deleted Auto Title"]},
+        )
+        drv = FakeAXDriver()
+        drv.active_title = "Some other chat"
+        client = self._client(drv)
+        client.dispatch_task("My Review", "hello", create_if_missing=True)
+        prompt = drv.submitted[0][1]
+        self.assertTrue(prompt.startswith("My Review\n"), prompt[:60])
+        self.assertNotIn("Old Deleted Auto Title", prompt.split("--- TASK ---")[0])
+
+    def test_truncated_sidebar_title_still_yields_the_in_progress_badge(self) -> None:
+        full = "A very long conversation title that continues"
+        truncated = "A very long conversation title…"
+        drv = FakeAXDriver()
+        drv.conversations = [{"title": truncated, "pinned": False, "badge": "in_progress"}]
+        drv.active_title = "Other chat"
+        client = self._client(drv)
+        client.setup()
+        rec = {
+            "schemaVersion": 1,
+            "taskId": "20261128-160000-bbbbbb",
+            "chat": full,
+            "requestedChat": full,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        self.assertIsNone(out.get("lastLookupError"))
+        self.assertEqual(drv.active_title, "Other chat")
+
+    def test_prepare_restores_a_visible_closed_window_before_the_preflight(self) -> None:
+        bridge = _PrepareOrderStub()
+        ok, reason = bridge.prepare_new_task_conversation(4242)
+        self.assertTrue(ok, reason)
+        self.assertEqual(bridge.calls, ["ensure", "assert", "new_chat", "task_mode"])

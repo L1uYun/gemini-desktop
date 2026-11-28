@@ -700,6 +700,13 @@ class GeminiDesktopClient:
                     out[k] = picks
         return out
 
+    def save_alias_safe(self, requested: str, actual: str) -> None:
+        """Best-effort alias write used on paths where a prompt has already been sent."""
+        try:
+            self.save_alias(requested, actual)
+        except (GeminiCLIError, OSError) as exc:
+            print(f"gemini-desktop: warning: alias not saved: {exc}", file=sys.stderr)
+
     def save_alias(self, requested: str, actual: str) -> None:
         """Remember a title Gemini assigned to a chat.
 
@@ -1129,7 +1136,7 @@ class GeminiDesktopClient:
             # requested title and let the next poll record the real one.
             final_title = clean_title
         elif not rename:
-            self.save_alias(clean_title, final_title)
+            self.save_alias_safe(clean_title, final_title)
         return {
             "ok": True,
             "requestedTitle": clean_title,
@@ -1177,17 +1184,10 @@ class GeminiDesktopClient:
                 return True
         if method == "sidebar_prefix" and norm_actual and norm_expected.startswith(norm_actual):
             return True
-        if method == "sidebar_ellipsis":
-            # Either side may be the truncated one (the user pastes a chats label, or the
-            # window shows the full auto title). Require an actual ellipsis so that an
-            # unrelated shorter title is not accepted as a prefix collision.
-            for src, other in ((norm_actual, norm_expected), (norm_expected, norm_actual)):
-                if src.endswith(("…", "...")):
-                    stem = src.rstrip("….").strip()
-                    if len(stem) >= 10 and other.startswith(stem):
-                        return True
-            return False
-        return False
+        # Either side may be the truncated one, and any open route (sidebar, Chats menu,
+        # search) can report the match. Require an actual ellipsis so that an unrelated
+        # shorter title is not accepted as a prefix collision.
+        return gemini_ax.titles_ellipsis_match(actual, expected)
 
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
         """Open the first candidate title that actually resolves to the active window."""
@@ -1437,6 +1437,10 @@ class GeminiDesktopClient:
                                         prep_reason, f"Could not create a new chat: {prep_reason}."
                                     )
                                 fresh_chat = True
+                                # The requested title is what the user asked for; the alias
+                                # may point at a deleted conversation and must not seed the
+                                # new chat's title hint or rename target.
+                                chat_title = requested_title
                     if not rename_create_pending:
                         if fresh_chat:
                             # We just created this chat, so it is already the active window; locating it
@@ -1451,7 +1455,7 @@ class GeminiDesktopClient:
                             if not ok_open:
                                 raise GeminiCLIError(open_reason, f"Could not open chat '{chat_title}': {open_reason}")
                             if opened_title and opened_title != chat_title:
-                                self.save_alias(requested_title, opened_title)
+                                self.save_alias_safe(requested_title, opened_title)
                                 chat_title = opened_title
                         poll = drv.poll_conversation(pid)
                         active_title = str(poll.get("window_title") or "")
@@ -1487,7 +1491,7 @@ class GeminiDesktopClient:
                         if fresh_chat:
                             if active_title and active_title not in gemini_ax.NEW_CHAT_TITLES:
                                 if active_title != chat_title:
-                                    self.save_alias(requested_title, active_title)
+                                    self.save_alias_safe(requested_title, active_title)
                                 chat_title = active_title
                         elif not self._title_matches(chat_title, active_title, open_reason):
                             raise GeminiCLIError(
@@ -1496,7 +1500,7 @@ class GeminiDesktopClient:
                             )
                         elif active_title and active_title != chat_title:
                             # Sidebar hit a truncated prefix; keep using the live title for polling.
-                            self.save_alias(requested_title, active_title)
+                            self.save_alias_safe(requested_title, active_title)
                             chat_title = active_title
                         if poll.get("confirmation_card"):
                             raise GeminiCLIError(
@@ -1552,13 +1556,13 @@ class GeminiDesktopClient:
                                 # Record the auto-generated title now so later polls can find the chat.
                                 named = drv.wait_for_chat_title(pid, timeout_s=3.0)
                                 if named:
-                                    self.save_alias(requested_title, named)
+                                    self.save_alias_safe(requested_title, named)
                                     chat_title = named
                             break
                 if rename_create_pending:
                     rename_create_pending = False
                     created = self.create_chat(
-                        chat_title,
+                        requested_title,
                         workspace=ws_path_eff,
                         workspace_required=workspace_required,
                         rename=True,
@@ -1661,6 +1665,12 @@ class GeminiDesktopClient:
         sidebar_titles: set[str] = set()
         sidebar_ok = False
         current_win_title = ""
+
+        def _title_is_candidate(title: str) -> bool:
+            return bool(title) and any(
+                self._title_matches(c, title, "sidebar_ellipsis") for c in candidates
+            )
+
         try:
             with self.ui_guard(drv, pid):
                 conv_info = drv.list_conversations(pid, include_menubar=False, max_sidebar=40)
@@ -1674,7 +1684,7 @@ class GeminiDesktopClient:
                     sidebar_titles.add(t)
                     if len(seen_titles) < 10:
                         seen_titles.append(t)
-                    if t in candidates and badge is None:
+                    if badge is None and _title_is_candidate(t):
                         badge = c.get("badge")
 
             # Task mode hides the sidebar entirely, so the only visible listing is the Chats
@@ -1821,11 +1831,11 @@ class GeminiDesktopClient:
                 if (
                     sidebar_ok
                     and self._is_fresh_task(record)
-                    and not any(t in sidebar_titles for t in candidates)
-                    and current_win_title not in candidates
+                    and not any(_title_is_candidate(t) for t in sidebar_titles)
+                    and not _title_is_candidate(current_win_title)
                 ):
                     newest = self._newest_sidebar_title(drv, pid)
-                    if newest and newest not in candidates:
+                    if newest and not _title_is_candidate(newest):
                         tried_newest = True
                         ok_try, _, reason_try = self._open_any_title(drv, pid, [newest])
                         if ok_try:
@@ -1833,7 +1843,7 @@ class GeminiDesktopClient:
                             if tid in str(cand_probe.get("text") or ""):
                                 ok_open, open_reason = True, reason_try
                                 probe = cand_probe
-                                self.save_alias(str(record.get("requestedChat") or chat_title), newest)
+                                self.save_alias_safe(str(record.get("requestedChat") or chat_title), newest)
                                 candidates = [newest, *candidates]
                 if not ok_open:
                     ok_open, _, open_reason = self._open_any_title(drv, pid, candidates)
@@ -1841,7 +1851,7 @@ class GeminiDesktopClient:
                     # Gemini renames a chat after its first reply, so a title recorded at dispatch
                     # time can vanish. The chat dispatched moments ago is the first unpinned row.
                     newest = self._newest_sidebar_title(drv, pid)
-                    if newest and newest not in candidates:
+                    if newest and not _title_is_candidate(newest):
                         ok_try, _, reason_try = self._open_any_title(drv, pid, [newest])
                         if ok_try:
                             cand_probe = drv.poll_conversation(pid)
@@ -1850,7 +1860,7 @@ class GeminiDesktopClient:
                             if tid in str(cand_probe.get("text") or ""):
                                 ok_open, open_reason = True, reason_try
                                 probe = cand_probe
-                                self.save_alias(str(record.get("requestedChat") or chat_title), newest)
+                                self.save_alias_safe(str(record.get("requestedChat") or chat_title), newest)
                                 candidates = [newest, *candidates]
                 if ok_open:
                     poll = probe if probe is not None else drv.poll_conversation(pid)
@@ -1873,7 +1883,7 @@ class GeminiDesktopClient:
             and active_now not in gemini_ax.NEW_CHAT_TITLES
         ):
             # Gemini renamed the chat after the reply; keep both titles addressable.
-            self.save_alias(str(record.get("requestedChat") or chat_title), active_now)
+            self.save_alias_safe(str(record.get("requestedChat") or chat_title), active_now)
             chat_title = active_now
             updates["chat"] = chat_title
         observed = list(
@@ -2083,6 +2093,16 @@ class GeminiDesktopClient:
             return EXIT_OK, result
 
         while True:
+            # Another process may have consumed the outbox and completed the task since our
+            # last iteration; stale in-memory state would keep waiting until the deadline.
+            try:
+                fresh_record = self.load_task(task_id)
+            except GeminiCLIError:
+                fresh_record = None
+            if fresh_record is not None:
+                record = fresh_record
+                if record.get("status") == "completed" and record.get("reply") is not None:
+                    return _build_completed_result(record)
             record = self.check_task_once(
                 record,
                 grace_seconds=grace_seconds,
@@ -2696,7 +2716,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_poll.add_argument("--wait", action="store_true", help="Block until task completes or times out")
     p_poll.add_argument("--timeout", type=float, default=600.0, help="Wait timeout in seconds (default: 600)")
     p_poll.add_argument("--poll-interval", type=float, default=1.5, help="Polling interval in seconds (default: 1.5)")
-    p_poll.add_argument("--grace", type=float, default=2.0, help="Grace window in seconds after idle (default: 2.0)")
+    p_poll.add_argument("--grace", type=float, default=2.0, help="Grace window after idle; only applies with --wait (default: 2.0)")
     p_poll.add_argument("--wait-attention", action="store_true", help="Keep waiting on manual confirmation cards")
     p_poll.add_argument("--out", help="Write final reply text atomically to this file")
     p_poll.add_argument("--on-done", help="Optional shell command to run upon completion (reply fed via stdin)")

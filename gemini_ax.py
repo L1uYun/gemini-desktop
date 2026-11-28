@@ -183,6 +183,17 @@ def title_starts_with(title: str, prefix: str) -> bool:
     return bool(np) and normalize_title_text(title).startswith(np)
 
 
+def titles_ellipsis_match(a: str, b: str) -> bool:
+    """True when either title is the other's ellipsized prefix, in either direction."""
+    na, nb = normalize_title_text(a), normalize_title_text(b)
+    for src, other in ((na, nb), (nb, na)):
+        if src.endswith(("…", "...")):
+            stem = src.rstrip("….").strip()
+            if len(stem) >= 10 and other.startswith(stem):
+                return True
+    return False
+
+
 def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
     """Parse Gemini sidebar row accessibility label (zh_CN + en) into structured fields."""
     text = (raw or "").strip()
@@ -1480,6 +1491,8 @@ class MacOSAXBridge:
         cur = self.get_window_title(pid)
         if titles_equal(cur or "", target):
             return True, "already_open"
+        if cur and titles_ellipsis_match(cur, target):
+            return True, "already_open_ellipsis"
 
         # Switching conversations presses UI; a hidden or minimised window would be
         # restored and brought forward. Refuse instead of flashing the app.
@@ -1517,7 +1530,11 @@ class MacOSAXBridge:
                         ) -> str:
                             for btn, parsed in batch:
                                 row_title = parsed["title"]
-                                if row_title == target or titles_equal(row_title, target):
+                                if (
+                                    row_title == target
+                                    or titles_equal(row_title, target)
+                                    or titles_ellipsis_match(row_title, target)
+                                ):
                                     # Either side can be ellipsized: Gemini truncates long
                                     # sidebar rows, and callers may paste that truncated label
                                     # straight back from `chats`. A prefix only counts when it
@@ -1592,11 +1609,10 @@ class MacOSAXBridge:
             cur_after = self.get_window_title(pid)
             if cur_after and titles_equal(cur_after, target):
                 return True, method
-            if method == "sidebar_ellipsis" and cur_after:
-                for src, other in ((cur_after, target), (target, cur_after)):
-                    stem = normalize_title_text(src).rstrip("….").strip()
-                    if len(stem) >= 10 and title_starts_with(other, stem):
-                        return True, method
+            # Whichever route switched the window (sidebar, Chats menu, search), a truncated
+            # label or target is verified by the same ellipsized-prefix rule.
+            if cur_after and titles_ellipsis_match(cur_after, target):
+                return True, method
             time.sleep(0.08)
         return False, "title_verification_failed"
 
@@ -2512,12 +2528,17 @@ class MacOSAXBridge:
         workspace_required: bool = True,
     ) -> tuple[bool, str]:
         """Open a fresh empty Task conversation and attach optional workspace (~0.4s, zero turns sent)."""
-        ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
-        if not ok_safe:
-            return False, safe_reason
+        # Creating a chat always presses UI, and a hidden app is refused by the safe-to-show
+        # preflight anyway: refuse before restoring anything. A visible app with a closed
+        # window is restored first (ask --create and open already behave this way).
+        if self.is_hidden(pid):
+            return False, "app_hidden"
         ok_win, _ = self.ensure_main_window_silent(pid)
         if not ok_win:
             return False, "no_main_window"
+        ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
+        if not ok_safe:
+            return False, safe_reason
         if not self.press_new_chat(pid):
             return False, "new_chat_failed"
         if not self.ensure_task_mode(pid):
