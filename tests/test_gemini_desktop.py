@@ -61,6 +61,9 @@ class FakeAXDriver:
     def ensure_main_window_silent(self, pid: int) -> tuple[bool, bool]:
         return True, True
 
+    def has_usable_main_window(self, pid: int) -> bool:
+        return True
+
     def get_window_title(self, pid: int) -> str:
         return self.active_title
 
@@ -126,9 +129,10 @@ class FakeAXDriver:
         self,
         pid: int,
         workspace_path: str | None = None,
+        workspace_required: bool = True,
     ) -> tuple[bool, str]:
         self.prepared = getattr(self, "prepared", [])
-        self.prepared.append({"workspace": workspace_path})
+        self.prepared.append({"workspace": workspace_path, "required": workspace_required})
         self.active_title = "新对话"
         return True, "ready"
 
@@ -1352,3 +1356,282 @@ class TestQuotedSentinelAndReconcile(unittest.TestCase):
         self.assertEqual(entries[0]["action"], "skip")
         self.assertEqual(entries[0]["reason"], "outbox_pending")
         self.assertEqual(client.load_task(tid)["status"], "in_flight")
+
+
+class _OpenStub(gd.gemini_ax.MacOSAXBridge):
+    """open_conversation double: sidebar and Chats-menu routes are directly observable."""
+
+    def __init__(
+        self,
+        *,
+        has_sidebar: bool,
+        rows: list[str] | None = None,
+        menu_ok: bool = True,
+        after_title: str = "",
+    ) -> None:
+        self.has_sidebar = has_sidebar
+        self.rows = rows or []
+        self.menu_ok = menu_ok
+        self.after_title = after_title
+        self.pressed = False
+        self.menu_calls = 0
+        self.search_calls = 0
+        self.cf = types.SimpleNamespace(
+            CFRelease=lambda ref: None,
+            CFArrayGetTypeID=lambda: 7,
+            CFGetTypeID=lambda ref: 7,
+        )
+
+    def is_hidden(self, pid: int) -> bool:  # type: ignore[override]
+        return False
+
+    def has_usable_main_window(self, pid: int) -> bool:  # type: ignore[override]
+        return True
+
+    def ensure_main_window_silent(self, pid: int):  # type: ignore[override]
+        return True, False
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _assert_safe_to_show_window(self, pid: int):  # type: ignore[override]
+        return True, "ok"
+
+    def get_window_title(self, pid: int):  # type: ignore[override]
+        return self.after_title if self.pressed else "Some other chat"
+
+    def _ensure_sidebar_open(self, pid: int, win: int):  # type: ignore[override]
+        return 3 if self.has_sidebar else None
+
+    def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0):  # type: ignore[override]
+        return [(100 + i, {"title": row}) for i, row in enumerate(self.rows)]
+
+    def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
+        self.pressed = True
+        return -25205
+
+    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:  # type: ignore[override]
+        self.menu_calls += 1
+        if self.menu_ok:
+            self.pressed = True
+            self.after_title = target_title
+            return True
+        return False
+
+    def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> bool:  # type: ignore[override]
+        self.search_calls += 1
+        return False
+
+
+class TestR4OpenRoutes(unittest.TestCase):
+    """R4-1/R4-7: shallow alias candidates must still reach the Chats menu; truncation is a prefix."""
+
+    def test_task_mode_shallow_candidate_uses_the_chats_menu(self) -> None:
+        bridge = _OpenStub(has_sidebar=False, menu_ok=True)
+        ok, method = bridge.open_conversation(1, "Auto Title", deep=False)
+        self.assertTrue(ok)
+        self.assertEqual(method, "menubar")
+        self.assertEqual(bridge.menu_calls, 1)
+        self.assertEqual(bridge.search_calls, 0)
+
+    def test_search_overlay_stays_deep_only(self) -> None:
+        shallow = _OpenStub(has_sidebar=False, menu_ok=False)
+        ok, reason = shallow.open_conversation(1, "Ghost", deep=False)
+        self.assertFalse(ok)
+        self.assertEqual(shallow.search_calls, 0)
+        deep = _OpenStub(has_sidebar=False, menu_ok=False)
+        ok, reason = deep.open_conversation(1, "Ghost", deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(deep.search_calls, 1)
+
+    def test_truncated_target_is_opened_and_verified_by_prefix(self) -> None:
+        truncated = "A very long conversation title…"
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=[truncated],
+            menu_ok=False,
+            after_title="A very long conversation title that continues here",
+        )
+        ok, method = bridge.open_conversation(1, truncated, deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "sidebar_ellipsis")
+
+
+class TestR4ReplyAndTaskRecords(unittest.TestCase):
+    """R4-4/R4-9/R4-10: reply extraction, task-record symlinks and shrinking transcripts."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_baseline_anchor_does_not_cut_a_reused_heading(self) -> None:
+        tid = "20261128-150000-aaaaaa"
+        start = f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        chunks = [
+            "Old intro",
+            f"{start}\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\nhi",
+            "## Summary",
+            "Intro paragraph of new answer",
+            "Only tail survives",
+            done,
+        ]
+        has, reply = gd.extract_gemini_reply(
+            "", tid, baseline_chunks=["Old intro", "## Summary"], current_chunks=chunks
+        )
+        self.assertTrue(has)
+        self.assertIn("## Summary", reply)
+        self.assertIn("Intro paragraph of new answer", reply)
+        self.assertIn("Only tail survives", reply)
+
+    def test_reply_quoting_the_start_marker_is_kept(self) -> None:
+        tid = "20261128-150000-bbbbbb"
+        start = f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        chunks = [
+            f"{start}\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\nhi",
+            "回答开始。",
+            f"正文引用了 {start} 这个标记。",
+            start,
+            "回答结束。",
+            done,
+        ]
+        has, reply = gd.extract_gemini_reply("", tid, current_chunks=chunks)
+        self.assertTrue(has)
+        self.assertIn("回答开始", reply)
+        self.assertIn("回答结束", reply)
+
+    def test_text_after_the_done_sentinel_is_not_part_of_the_reply(self) -> None:
+        tid = "20261128-150000-eeeeee"
+        start = f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        chunks = [
+            f"{start}\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\nhi",
+            f"OK\n{done}",
+            "info",
+        ]
+        has, reply = gd.extract_gemini_reply("", tid, current_chunks=chunks)
+        self.assertTrue(has)
+        self.assertEqual(reply, "OK")
+
+    def test_task_record_symlink_is_reported_not_crashed(self) -> None:
+        client = self._client()
+        client.setup()
+        tasks = self.state_dir / "tasks"
+        (tasks / "20260101-000000-aaaaaa.json").symlink_to(tasks / "missing.json")
+        self.assertEqual(client.list_tasks(), [])
+        with self.assertRaises(gd.GeminiCLIError):
+            client.load_task("20260101-000000-aaaaaa")
+
+    def test_shrunk_transcript_with_visible_echo_keeps_checking(self) -> None:
+        drv = FakeAXDriver()
+        tid = "20261128-150000-cccccc"
+        start = f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        drv.active_title = "Reviewer"
+        drv.poll_states["Reviewer"] = [
+            {
+                "has_window": True,
+                "window_title": "Reviewer",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": [f"{start}\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\nhi", "new answer"],
+                "text": f"{start} new answer",
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        client.setup()
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Reviewer",
+            "requestedChat": "Reviewer",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "sentMessage": "hi",
+            "baselineTextLen": 5000,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertNotEqual(out.get("status"), "completed")
+        self.assertTrue(out.get("lastReplyHash"), "the stability window must start despite the shorter transcript")
+
+
+class TestR4NeedsAttentionResume(unittest.TestCase):
+    def test_wait_after_confirming_completes_instead_of_exit_3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            drv = FakeAXDriver()
+            drv.active_title = "Reviewer"
+            tid = "20261128-150000-dddddd"
+            start = f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+            done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+            drv.poll_states["Reviewer"] = [
+                {
+                    "has_window": True,
+                    "window_title": "Reviewer",
+                    "busy": False,
+                    "confirmation_card": None,
+                    "has_copy_button": True,
+                    "chunks": [f"{start}\n[CLI Auto-Dispatch] taskId={tid}\n--- TASK ---\nhi", "ok", done],
+                    "text": f"{start}\nok\n{done}",
+                    "truncated": False,
+                }
+            ]
+            client = gd.GeminiDesktopClient(state_dir=state_dir, ax_driver=drv)
+            client.setup()
+            rec = {
+                "schemaVersion": 1,
+                "taskId": tid,
+                "chat": "Reviewer",
+                "requestedChat": "Reviewer",
+                "status": "needs_attention",
+                "confirmationCard": "ActionCardRemyConfirmationCard",
+                "replyMode": "ax",
+                "rawMode": False,
+                "sentMessage": "hi",
+                "baselineTextLen": 0,
+                "baselineChunks": [],
+                "createdAt": gd.now_iso(),
+                "updatedAt": gd.now_iso(),
+                "reply": None,
+            }
+            gd.atomic_write_json(client.task_file(tid), rec)
+            code, res = client.wait_for_task(
+                tid, timeout=5.0, poll_interval=0.05, grace_seconds=0.3
+            )
+            self.assertEqual(code, 0, res)
+            self.assertEqual(res.get("status"), "completed")
+            self.assertEqual(res.get("reply"), "ok")
+
+
+class TestR4CreateDedupe(unittest.TestCase):
+    def test_truncated_sidebar_title_prevents_duplicate_creation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            drv = FakeAXDriver()
+            truncated = "A very long conversation title…"
+            full = "A very long conversation title that continues"
+            drv.conversations = [{"title": truncated, "pinned": False, "badge": None}]
+            drv.active_title = truncated
+            client = gd.GeminiDesktopClient(state_dir=state_dir, ax_driver=drv)
+            client.setup()
+            with patch.object(
+                client, "_open_any_title", return_value=(True, truncated, "sidebar_ellipsis")
+            ):
+                record = client.dispatch_task(full, "hello", create_if_missing=True)
+            self.assertFalse(getattr(drv, "prepared", []), "an ellipsized existing chat must not be recreated")
+            self.assertTrue(drv.submitted)
+            self.assertEqual(record["chat"], truncated)

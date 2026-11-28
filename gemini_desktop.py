@@ -383,9 +383,15 @@ def extract_gemini_reply(
 
         last_start_idx = -1
         if not raw_mode:
-            for idx, ch in enumerate(chunks):
-                if start_marker in ch:
-                    last_start_idx = idx
+            start_idxs = [idx for idx, ch in enumerate(chunks) if start_marker in ch]
+            echo_idxs = [idx for idx in start_idxs if "--- TASK ---" in chunks[idx]]
+            # The dispatched prompt echo always carries the "--- TASK ---" header. A reply
+            # that quotes the marker (audits do exactly that) does not, so it must not be
+            # mistaken for the turn boundary.
+            if echo_idxs:
+                last_start_idx = echo_idxs[0]
+            elif start_idxs:
+                last_start_idx = start_idxs[0]
         cut_idx = (last_start_idx + 1) if last_start_idx != -1 else 0
 
         if not raw_mode:
@@ -424,17 +430,9 @@ def extract_gemini_reply(
                                 break
                         if cut_idx > 0:
                             break
-            else:
-                after_start = chunks[last_start_idx + 1 :]
-                for anchor in reversed(base[-6:]):
-                    if len(anchor) < 6:
-                        continue
-                    for off in range(len(after_start) - 1, -1, -1):
-                        if after_start[off] == anchor:
-                            cut_idx = max(cut_idx, last_start_idx + 1 + off + 1)
-                            break
-                    if cut_idx > last_start_idx + 1:
-                        break
+            # When the echo was found, everything after it is this task's reply. Searching
+            # baseline anchors there used to cut the reply at any repeated heading (for
+            # example "## Summary") whose baseline copy had scrolled out of the AX tree.
 
         tail_chunks = chunks[cut_idx:]
 
@@ -453,7 +451,13 @@ def extract_gemini_reply(
     else:
         raw_reply = poll_text or ""
         if not raw_mode and start_marker in raw_reply:
-            after = raw_reply.rsplit(start_marker, 1)[1]
+            positions: list[int] = []
+            pos = raw_reply.find(start_marker)
+            while pos != -1:
+                positions.append(pos)
+                pos = raw_reply.find(start_marker, pos + 1)
+            cut = next((p for p in positions if "--- TASK ---" in raw_reply[p:]), positions[0])
+            after = raw_reply[cut + len(start_marker):]
             if "--- TASK ---" in after:
                 after = after.split("--- TASK ---", 1)[1]
             raw_reply = after
@@ -468,26 +472,39 @@ def extract_gemini_reply(
 
     cleaned_lines: list[str] = []
     skip_prompt_echo = False
-    for line in raw_reply.splitlines():
+    raw_lines = raw_reply.splitlines()
+    for line_no, line in enumerate(raw_lines):
         s = line.strip()
-        if not raw_mode and start_marker in s:
-            skip_prompt_echo = True
-            continue
+        if not raw_mode and s == start_marker:
+            # Only a marker line followed by the dispatch header is a prompt echo. A reply
+            # that quotes the marker (on its own line or inline) must not swallow the rest
+            # of the answer, including its sentinel.
+            lookahead = "\n".join(raw_lines[line_no + 1 : line_no + 6])
+            if "[CLI Auto-Dispatch]" in lookahead or "--- TASK ---" in lookahead:
+                skip_prompt_echo = True
+                continue
         if skip_prompt_echo:
             if "--- TASK ---" in s:
                 skip_prompt_echo = False
             continue
+        stop_after_line = False
         if not raw_mode:
             if s == done_marker:
-                continue
+                break
             if done_marker in s:
                 s = s.replace(done_marker, "").strip()
                 if not s:
-                    continue
+                    break
                 line = s
+                # The sentinel ends this task's reply. AX tree order can place a stray tail
+                # node from the previous turn after it (observed live as "OK\ninfo"); that
+                # text belongs to an older reply and must not leak into this one.
+                stop_after_line = True
         if s in _UI_NOISE_EXACT or s in gemini_ax.CHROME_TEXTS:
             continue
         cleaned_lines.append(line)
+        if stop_after_line:
+            break
 
     cleaned = "\n".join(cleaned_lines).strip()
     if not cleaned:
@@ -704,8 +721,11 @@ class GeminiDesktopClient:
         else:
             pairs = (("编辑", "下一个模型"), ("Edit", "Next Model"))
         drv, pid = self.require_ready_gui()
-        with focus_guard(drv, pid):
-            self._press_model_menu_unlocked(pairs)
+        # The menu press is a global UI action (System Events); without the shared UI lock it
+        # can interleave with another process opening Folders/rename or switching chats.
+        with self.ui_lock():
+            with focus_guard(drv, pid):
+                self._press_model_menu_unlocked(pairs)
 
     def _press_model_menu_unlocked(self, pairs: tuple[tuple[str, str], ...]) -> None:
         last_err = ""
@@ -800,6 +820,28 @@ class GeminiDesktopClient:
             return None
         return self.set_model(default_model)
 
+    def _align_default_model(self) -> dict[str, Any] | None:
+        """Apply defaultModel even when Gemini's main window is currently closed.
+
+        The model selector only exists while a window exists, so the old order (align, then
+        restore) silently violated the persisted model constraint. A hidden window stays
+        untouched: dispatch will report app_hidden instead of flashing the app to fix a
+        setting that cannot be used anyway.
+        """
+        default_model = self.config().get("defaultModel")
+        if not isinstance(default_model, str) or not default_model.strip():
+            return None
+        drv, pid = self.require_ready_gui()
+        if not drv.has_usable_main_window(pid):
+            if drv.is_hidden(pid):
+                return None
+            with self.ui_lock():
+                with focus_guard(drv, pid):
+                    ok_win, _ = drv.ensure_main_window_silent(pid)
+            if not ok_win:
+                return None
+        return self.apply_default_model()
+
     def task_file(self, task_id: str) -> Path:
         if not TASK_ID_RE.fullmatch(task_id):
             raise GeminiCLIError("invalid_task_id", f"Invalid task ID: {task_id}")
@@ -850,7 +892,14 @@ class GeminiDesktopClient:
         path = self.task_file(task_id)
         if not path.exists():
             raise GeminiCLIError("task_not_found", f"Task not found: {task_id}")
-        data = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+        try:
+            data = decode_strict_json(read_regular_bytes(path, DEFAULT_MAX_RECEIPT_BYTES))
+        except OSError as exc:
+            # read_regular_bytes refuses symlinks with ELOOP; an uncaught OSError would
+            # print a traceback and break the --json contract.
+            raise GeminiCLIError(
+                "task_record_unreadable", f"Could not read task record {path}: {exc}"
+            ) from exc
         if not isinstance(data, dict) or data.get("taskId") != task_id:
             raise GeminiCLIError("corrupt_task_record", f"Corrupt task file: {path}")
         return data
@@ -858,7 +907,18 @@ class GeminiDesktopClient:
     def list_tasks(self, limit: int = 30, status: str | None = None) -> list[dict[str, Any]]:
         self.setup()
         items: list[dict[str, Any]] = []
-        paths = sorted((self.state_dir / "tasks").glob("*.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        def _mtime_ns(path: Path) -> int:
+            try:
+                return path.stat().st_mtime_ns
+            except OSError:
+                # A dangling symlink must not abort listing; sort it last and skip it below.
+                return 0
+
+        paths = sorted(
+            (self.state_dir / "tasks").glob("*.json"),
+            key=_mtime_ns,
+            reverse=True,
+        )
         for path in paths:
             if len(items) >= limit:
                 break
@@ -1231,7 +1291,7 @@ class GeminiDesktopClient:
         if self.task_file(tid).exists():
             raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
 
-        self.apply_default_model()
+        self._align_default_model()
         ws_path_eff: str | None = None
         if workspace:
             p = Path(workspace).expanduser().resolve()
@@ -1254,6 +1314,12 @@ class GeminiDesktopClient:
             deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
             while True:
                 drv, pid = self.require_ready_gui()
+                if drv.is_hidden(pid) and not drv.has_usable_main_window(pid):
+                    raise GeminiCLIError(
+                        "app_hidden",
+                        "Gemini 窗口当前隐藏且已关闭，后台模式不会把它唤到前台；"
+                        "请先在菜单栏点一下 Gemini，让窗口出现后重试。",
+                    )
                 with self.ui_guard(drv, pid):
                     ok_win, _ = drv.ensure_main_window_silent(pid)
                     if not ok_win:
@@ -1268,7 +1334,10 @@ class GeminiDesktopClient:
                         # Sidebar rows truncate long titles with an ellipsis, so an exact set
                         # intersection is not enough to prove the chat is missing.
                         found = bool(wanted & existing) or any(
-                            self._title_matches(w, e) for w in wanted for e in existing
+                            self._title_matches(w, e)
+                            or self._title_matches(w, e, "sidebar_ellipsis")
+                            for w in wanted
+                            for e in existing
                         )
                         if not found:
                             if rename_on_create:
@@ -1279,7 +1348,9 @@ class GeminiDesktopClient:
                                 # the chat with its requested title: the seed made Gemini answer
                                 # a throwaway prompt and cost ~35s per create.
                                 ok_prep, prep_reason = drv.prepare_new_task_conversation(
-                                    pid, workspace_path=ws_path_eff
+                                    pid,
+                                    workspace_path=ws_path_eff,
+                                    workspace_required=workspace_required,
                                 )
                                 if not ok_prep:
                                     if prep_reason in ("app_hidden", "app_not_full_view"):
@@ -1374,6 +1445,12 @@ class GeminiDesktopClient:
                                     if workspace_required:
                                         raise GeminiCLIError("workspace_attach_failed", msg)
                                     print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
+                                elif ws_reason == "attached_unverified":
+                                    print(
+                                        f"gemini-desktop: warning: workspace '{ws_path_eff}' attach "
+                                        "could not be verified from the UI; continuing",
+                                        file=sys.stderr,
+                                    )
                             outbox_path = self.outbox_file(tid)
                             prompt_to_send = (
                                 message
@@ -1461,6 +1538,19 @@ class GeminiDesktopClient:
             merged = self.update_task(tid, updates, base_record=record)
             record.update(merged)
             return record
+
+        def _clear_stale_attention() -> None:
+            # After the user confirms a card, the record still says needs_attention until a
+            # check actually observes the chat again. Clearing it here lets `poll --wait`
+            # keep waiting; if the card is still on screen the UI check re-raises it.
+            if record.get("status") == "needs_attention":
+                _persist(
+                    {
+                        "status": "in_flight",
+                        "confirmationCard": None,
+                        "updatedAt": now_iso(),
+                    }
+                )
 
         # 1. Primary channel: structured outbox JSON (honored whenever written)
         if not raw_mode:
@@ -1591,6 +1681,7 @@ class GeminiDesktopClient:
         idle_wall = record.get("idleSince")
         if effective_grace > 0 and not idle_wall:
             _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
+            _clear_stale_attention()
             return record
         if idle_wall and effective_grace > 0:
             try:
@@ -1602,8 +1693,10 @@ class GeminiDesktopClient:
                 # A wall-clock jump backwards makes elapsed negative forever; restart the
                 # grace window instead of waiting for a timestamp in the future.
                 _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
+                _clear_stale_attention()
                 return record
             if elapsed < effective_grace:
+                _clear_stale_attention()
                 return record
 
         # Re-check outbox right before touching UI
@@ -1718,6 +1811,9 @@ class GeminiDesktopClient:
                 }
             )
 
+        # No card is visible on this check, so any needs_attention left on the record is stale.
+        _clear_stale_attention()
+
         if poll.get("busy"):
             state["idle_since"] = None
             state["stable_since"] = None
@@ -1776,7 +1872,12 @@ class GeminiDesktopClient:
 
         base_len = int(record.get("baselineTextLen") or 0)
         cur_total_len = len(str(poll.get("text") or ""))
-        if not has_sentinel and cur_total_len <= base_len + 4:
+        start_marker = f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}"
+        has_start_marker = start_marker in str(poll.get("text") or "")
+        if not has_sentinel and not has_start_marker and cur_total_len <= base_len + 4:
+            # Without our dispatch echo on screen, a shrunken transcript may just be the old
+            # conversation. With it, virtualization removed old rows and the new reply is real;
+            # the stability window below decides completion.
             return record
 
         # Explicit DONE sentinel with not-busy state is authoritative on both one-shot and --wait.

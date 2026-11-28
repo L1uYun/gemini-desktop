@@ -1447,6 +1447,11 @@ class MacOSAXBridge:
         if not target:
             return False, "empty_target_title"
 
+        # Restoring a hidden app's closed window flashes it on screen only to fail the
+        # safe-to-show preflight a moment later; refuse before paying for the restore.
+        if self.is_hidden(pid) and not self.has_usable_main_window(pid):
+            return False, "app_hidden"
+
         ok_win, _ = self.ensure_main_window_silent(pid)
         if not ok_win:
             return False, "no_main_window"
@@ -1490,9 +1495,21 @@ class MacOSAXBridge:
                             batch: list[tuple[int, dict[str, Any]]],
                         ) -> str:
                             for btn, parsed in batch:
-                                if parsed["title"] == target:
-                                    if _press_and_verify(btn, ""):
-                                        return "sidebar"
+                                row_title = parsed["title"]
+                                if row_title == target or titles_equal(row_title, target):
+                                    # Either side can be ellipsized: Gemini truncates long
+                                    # sidebar rows, and callers may paste that truncated label
+                                    # straight back from `chats`. A prefix only counts when it
+                                    # was not already on screen before the press.
+                                    stem = ""
+                                    for cand in (row_title, target):
+                                        if cand.endswith(("…", "...")):
+                                            s = normalize_title_text(cand).rstrip("….").strip()
+                                            if len(s) >= 10:
+                                                stem = s
+                                                break
+                                    if _press_and_verify(btn, stem):
+                                        return "sidebar_ellipsis" if stem else "sidebar"
                                     return ""
                             # Only match truncated rows when SwiftUI explicitly rendered an ellipsis
                             # and the stem uniquely identifies a single row in the batch.
@@ -1530,9 +1547,11 @@ class MacOSAXBridge:
                     finally:
                         self.cf.CFRelease(outline)
 
-                # The menu-bar and search fallbacks cost seconds; alias candidates before
-                # the last one run with deep=False so a stale title cannot pay that price.
-                if deep and not method:
+                # The Chats menu is the only route in Task mode (no sidebar) and for chats
+                # below the materialized rows, so every candidate may use it. It is bounded.
+                # The search overlay is the slow, stateful fallback: only the deep (last)
+                # candidate pays for it.
+                if not method:
                     if self._press_menubar_conversation(app_el, pid, target):
                         method = "menubar"
 
@@ -1553,9 +1572,10 @@ class MacOSAXBridge:
             if cur_after and titles_equal(cur_after, target):
                 return True, method
             if method == "sidebar_ellipsis" and cur_after:
-                stem = normalize_title_text(cur_after).rstrip("….").strip()
-                if len(stem) >= 10 and title_starts_with(target, stem):
-                    return True, method
+                for src, other in ((cur_after, target), (target, cur_after)):
+                    stem = normalize_title_text(src).rstrip("….").strip()
+                    if len(stem) >= 10 and title_starts_with(other, stem):
+                        return True, method
             time.sleep(0.08)
         return False, "title_verification_failed"
 
@@ -1935,14 +1955,17 @@ class MacOSAXBridge:
                 skip_outline=False,
                 max_depth=8,
             )
+            released: set[int] = set()
             for item in raw_items:
                 if self._has_descendant_role(item, "AXMenuItem", max_depth=3):
                     self.cf.CFRelease(item)
+                    released.add(item)
                 else:
                     items.append(item)
         except Exception:
             for item in raw_items:
-                self.cf.CFRelease(item)
+                if item not in released:
+                    self.cf.CFRelease(item)
             self.cf.CFRelease(menu_el)
             raise
         return menu_el, items
@@ -2465,6 +2488,7 @@ class MacOSAXBridge:
         self,
         pid: int,
         workspace_path: str | None = None,
+        workspace_required: bool = True,
     ) -> tuple[bool, str]:
         """Open a fresh empty Task conversation and attach optional workspace (~0.4s, zero turns sent)."""
         ok_safe, safe_reason = self._assert_safe_to_show_window(pid)
@@ -2480,7 +2504,19 @@ class MacOSAXBridge:
         if workspace_path:
             ok_ws, ws_reason = self.attach_workspace_folder(pid, workspace_path)
             if not ok_ws:
-                return False, ws_reason
+                if workspace_required:
+                    return False, ws_reason
+                print(
+                    f"gemini-desktop: warning: workspace '{workspace_path}' not attached: "
+                    f"{ws_reason}; continuing without it",
+                    file=sys.stderr,
+                )
+            elif ws_reason == "attached_unverified":
+                print(
+                    f"gemini-desktop: warning: workspace '{workspace_path}' attach could not be "
+                    "verified from the UI; continuing",
+                    file=sys.stderr,
+                )
         return True, "ready"
 
     def create_task_conversation(
