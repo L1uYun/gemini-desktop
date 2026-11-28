@@ -843,7 +843,9 @@ class GeminiDesktopClient:
             ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
                 raise GeminiCLIError("no_main_window", "Could not locate Gemini.app main window.")
-            return drv.list_bookmarked_folders(pid)
+            raw = drv.list_bookmarked_folders(pid)
+            # The AX layer reports folder labels as plain strings; callers expect objects.
+            return [f if isinstance(f, dict) else {"name": str(f), "path": None} for f in raw]
 
     def create_chat(
         self,

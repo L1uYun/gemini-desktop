@@ -512,6 +512,15 @@ class TestCLIFlows(unittest.TestCase):
         self.assertEqual(record["reply"], part_b)
 
 
+    def test_folders_normalizes_plain_string_names(self) -> None:
+        """The AX layer reports folder labels as strings; the CLI must not call .get on them."""
+        self.drv.list_bookmarked_folders = lambda pid: ["agentwork", "~"]  # type: ignore[assignment]
+        client = gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=self.drv)
+        self.assertEqual(
+            client.list_folders(),
+            [{"name": "agentwork", "path": None}, {"name": "~", "path": None}],
+        )
+
     def test_one_shot_poll_settles_after_grace_elapsed(self) -> None:
         """A fresh `poll` process must not restart the idle grace clock forever."""
         tid = "20261128-101010-abc123"
