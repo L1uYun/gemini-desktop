@@ -244,13 +244,17 @@ def front_pid() -> int | None:
 
 
 def activate_pid(pid: int) -> bool:
-    """Bring one application forward without System Events (fast, no automation permission)."""
+    """Bring one application forward without System Events (fast, no automation permission).
+
+    NSApplicationActivateIgnoringOtherApps (2) is required since macOS 14: a plain
+    activateWithOptions:(AllWindows) call from a background process is silently ignored.
+    """
     try:
         c = _ns_objc()
         app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], int(pid))
         if not app:
             return False
-        return bool(c["send_bool3"](app, c["sel_activate"], True))
+        return bool(c["send_bool3"](app, c["sel_activate"], 3))
     except Exception:
         return False
 
@@ -267,7 +271,13 @@ def restore_front_after_show(shown_pid: int, front_before: int | None, timeout_s
     return False
 
 
+_FRAMEWORKS: tuple[Any, Any, Any] | None = None
+
+
 def _load_frameworks() -> tuple[Any, Any, Any]:
+    global _FRAMEWORKS
+    if _FRAMEWORKS is not None:
+        return _FRAMEWORKS
     cf_path = ctypes.util.find_library("CoreFoundation") or "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
     ax_path = ctypes.util.find_library("ApplicationServices") or "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
     cg_path = ctypes.util.find_library("CoreGraphics") or "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics"
@@ -288,6 +298,8 @@ def _load_frameworks() -> tuple[Any, Any, Any]:
     cf.CFStringGetCString.restype = ctypes.c_bool
     cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
     cf.CFGetTypeID.restype = ctypes.c_ulong
+    cf.CFEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFEqual.restype = ctypes.c_bool
     cf.CFStringGetTypeID.restype = ctypes.c_ulong
     cf.CFArrayGetTypeID.restype = ctypes.c_ulong
     cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
@@ -325,7 +337,8 @@ def _load_frameworks() -> tuple[Any, Any, Any]:
         cg.CGSessionCopyCurrentDictionary.argtypes = []
         cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
 
-    return cf, ax, cg
+    _FRAMEWORKS = (cf, ax, cg)
+    return _FRAMEWORKS
 
 
 def is_ax_trusted() -> bool:
@@ -923,6 +936,7 @@ class MacOSAXBridge:
         if not rows_ref:
             return []
         results: list[tuple[int, dict[str, Any]]] = []
+        handed_off = False
         seen_filter = start_row > 12
         arr_tid = self.cf.CFArrayGetTypeID()
         try:
@@ -965,8 +979,14 @@ class MacOSAXBridge:
                 results.append((btn, parsed))
                 if max_items is not None and len(results) >= max_items:
                     break
+            handed_off = True
             return results
         finally:
+            if not handed_off:
+                # An exception mid-scan would otherwise leak every button retained so far:
+                # the caller only releases the list this function returns.
+                for btn, _ in results:
+                    self.cf.CFRelease(btn)
             self.cf.CFRelease(rows_ref)
 
     def _list_menubar_conversations(self, app_el: int) -> list[str]:
@@ -1309,7 +1329,11 @@ class MacOSAXBridge:
                                 self.cf.CFRelease(btn)
 
                         if deep and not method and len(fast_btns) >= 80:
-                            all_btns = self._iter_sidebar_buttons(outline, max_items=None)
+                            # The first 80 rows were just checked; resume after them instead of
+                            # re-parsing the whole sidebar from row 0.
+                            all_btns = self._iter_sidebar_buttons(
+                                outline, max_items=None, start_row=80
+                            )
                             try:
                                 method = _try_press_in_batch(all_btns)
                             finally:
@@ -1679,21 +1703,33 @@ class MacOSAXBridge:
                 break
             time.sleep(0.05)
         if menu_el is None:
+            # The press thread may still be blocked and pop the menu later; close it so the
+            # popover does not linger on screen after this call has already given up.
+            try:
+                self.perform_action(win, "AXCancel")
+            except Exception:
+                pass
             return None, []
 
         items: list[int] = []
         raw_items: list[int] = []
-        self._walk(
-            menu_el,
-            lambda el, r: (self.cf.CFRetain(el), raw_items.append(el), False)[2] if r == "AXMenuItem" else False,
-            skip_outline=False,
-            max_depth=8,
-        )
-        for item in raw_items:
-            if self._has_descendant_role(item, "AXMenuItem", max_depth=3):
+        try:
+            self._walk(
+                menu_el,
+                lambda el, r: (self.cf.CFRetain(el), raw_items.append(el), False)[2] if r == "AXMenuItem" else False,
+                skip_outline=False,
+                max_depth=8,
+            )
+            for item in raw_items:
+                if self._has_descendant_role(item, "AXMenuItem", max_depth=3):
+                    self.cf.CFRelease(item)
+                else:
+                    items.append(item)
+        except Exception:
+            for item in raw_items:
                 self.cf.CFRelease(item)
-            else:
-                items.append(item)
+            self.cf.CFRelease(menu_el)
+            raise
         return menu_el, items
 
     def list_bookmarked_folders(self, pid: int) -> list[str]:
@@ -1845,16 +1881,23 @@ class MacOSAXBridge:
                     return False, current_title
                 target_btn = None
                 try:
-                    btns = self._iter_sidebar_buttons(outline)
-                    try:
-                        for btn, parsed in btns:
-                            if parsed["title"] == current_title:
-                                self.cf.CFRetain(btn)
-                                target_btn = btn
-                                break
-                    finally:
-                        for btn, _ in btns:
-                            self.cf.CFRelease(btn)
+                    def _scan(max_items: int | None) -> int | None:
+                        btns = self._iter_sidebar_buttons(outline, max_items=max_items)
+                        try:
+                            for btn, parsed in btns:
+                                if parsed["title"] == current_title:
+                                    self.cf.CFRetain(btn)
+                                    return btn
+                        finally:
+                            for btn, _ in btns:
+                                self.cf.CFRelease(btn)
+                        return None
+
+                    # Renaming almost always targets a recent chat; only fall back to the full
+                    # 700+ row walk when the top of the sidebar does not contain it.
+                    target_btn = _scan(20)
+                    if target_btn is None:
+                        target_btn = _scan(None)
                 finally:
                     self.cf.CFRelease(outline)
 
@@ -2049,7 +2092,7 @@ class MacOSAXBridge:
                 has_body_sibling = False
                 for i in range(count):
                     sib = self.cf.CFArrayGetValueAtIndex(sibs, i)
-                    if not sib or sib == el:
+                    if not sib or self.cf.CFEqual(sib, el):
                         continue
                     s_role = self._get_str(sib, "AXRole")
                     if s_role == "AXStaticText":
