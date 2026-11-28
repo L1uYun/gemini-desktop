@@ -1064,9 +1064,12 @@ class GeminiDesktopClient:
             stamp = rec.get("updatedAt") or rec.get("createdAt")
             try:
                 when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+                age_s = (now - when).total_seconds()
             except (TypeError, ValueError):
-                when = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
-            age_s = (now - when).total_seconds()
+                # Covers a naive ISO value too: subtraction raises TypeError, not ValueError.
+                age_s = (
+                    now - datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+                ).total_seconds()
             if age_s < older_than_s:
                 continue
             entry = {
@@ -1096,9 +1099,9 @@ class GeminiDesktopClient:
                     stamp2 = current.get("updatedAt") or current.get("createdAt")
                     try:
                         when2 = datetime.fromisoformat(str(stamp2).replace("Z", "+00:00"))
+                        return (datetime.now(timezone.utc) - when2).total_seconds() >= _cutoff
                     except (TypeError, ValueError):
                         return True
-                    return (datetime.now(timezone.utc) - when2).total_seconds() >= _cutoff
 
                 updated = self.update_task(
                     tid,
@@ -1570,7 +1573,10 @@ class GeminiDesktopClient:
                                 if (
                                     create_if_missing
                                     and prefix_only_match
-                                    and open_reason == "title_verification_failed"
+                                    and open_reason in (
+                                        "title_verification_failed",
+                                        "conversation_not_found",
+                                    )
                                 ):
                                     # The dedupe hit was a truncated row of another chat:
                                     # retry this loop as an explicit create.
@@ -1787,7 +1793,6 @@ class GeminiDesktopClient:
         # 2. Lightweight sidebar check first (only the recent window: a full 700+ row scan
         #    costs 15s, and an in-flight task is always near the top of the sidebar).
         badge: str | None = None
-        badge_pending: str | None = None
         badge_rows: list[tuple[str, Any]] = []
         seen_titles: list[str] = []
         sidebar_titles: set[str] = set()
@@ -1850,8 +1855,8 @@ class GeminiDesktopClient:
             )
             if exact_attr or truncated_target:
                 badge = row_badge
-            else:
-                badge_pending = row_badge
+            # Otherwise the only row matching shares a visible prefix with the target but
+            # may be a different chat; its badge must not drive this task's state.
 
         # A title carrying the taskId survives Gemini's rewrites; try it before any alias.
         tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
@@ -2040,10 +2045,6 @@ class GeminiDesktopClient:
             # Gemini can rewrite the title again after we opened it; the taskId embedded in
             # the conversation body is the ground truth that this is the right chat.
             return _record_lookup_failure(f"title_mismatch:{active_now or '(empty)'}")
-        if badge is None and badge_pending:
-            late_badge = _apply_badge(badge_pending)
-            if late_badge is not None:
-                return late_badge
         updates: dict[str, Any] = {}
         if (
             active_now

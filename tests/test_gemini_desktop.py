@@ -1969,7 +1969,7 @@ class TestR6Regressions(unittest.TestCase):
         self.assertTrue(prompt.startswith("My Review\n"), prompt[:60])
         self.assertNotIn("Old Deleted Auto Title", prompt.split("--- TASK ---")[0])
 
-    def test_truncated_sidebar_title_still_yields_the_in_progress_badge(self) -> None:
+    def test_truncated_sidebar_row_does_not_override_the_open_chat_state(self) -> None:
         full = "A very long conversation title that continues"
         truncated = "A very long conversation title…"
         drv = FakeAXDriver()
@@ -3068,3 +3068,165 @@ class TestR13Regressions(unittest.TestCase):
     def test_naive_created_at_is_not_treated_as_fresh(self) -> None:
         rec = self._record("20261129-150002-r13frs", createdAt="2026-11-28T12:00:00")
         self.assertFalse(gd.GeminiDesktopClient._is_fresh_task(rec))
+
+
+class _SidebarDupStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self, rows: list[tuple[str, str | None]]) -> None:
+        self.rows = rows
+        self.cf = types.SimpleNamespace(
+            CFRelease=lambda ref: None,
+            CFArrayGetTypeID=lambda: 7,
+            CFGetTypeID=lambda ref: 7,
+        )
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        return "Current" if (el == 2 and name == "AXTitle") else ""
+
+    def _find_sidebar_outline(self, win: int):  # type: ignore[override]
+        return 3
+
+    def _iter_sidebar_buttons(self, outline, **kwargs):  # type: ignore[override]
+        return [
+            (100 + i, {"title": title, "pinned": False, "badge": badge})
+            for i, (title, badge) in enumerate(self.rows)
+        ]
+
+    def _list_menubar_conversations(self, app_el: int) -> list[str]:  # type: ignore[override]
+        return []
+
+
+class _TaskModeAmbiguityStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self, names: list[str]) -> None:
+        self.names = names
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _ensure_sidebar_open(self, pid: int, win: int):  # type: ignore[override]
+        return None
+
+    def _list_menubar_conversations(self, app_el: int) -> list[str]:  # type: ignore[override]
+        return self.names
+
+
+class _NotFoundOpenDriver(FakeAXDriver):
+    def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
+        return False, "conversation_not_found"
+
+
+class TestR14Regressions(unittest.TestCase):
+    """Guards for the fourteenth review: prefix badges never override the opened chat,
+    duplicate sidebar labels stay visible to ambiguity checks, --create retries on a
+    prefix-only not-found, naive reconcile timestamps do not crash, and Task mode checks
+    the Chats menu for truncated-title ambiguity."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, chat: str) -> dict:
+        return {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat,
+            "requestedChat": chat,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+
+    def test_prefix_badge_never_overrides_a_completed_poll(self) -> None:
+        full = "Long Project Audit Round 14"
+        tid = "20261129-160000-r14bdg"
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": "Long Project Audit…", "pinned": False, "badge": "needs_attention"}
+        ]
+        drv.active_title = full
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        drv.poll_states[full] = [
+            {
+                "has_window": True,
+                "window_title": full,
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": [f"Answer\n{done}"],
+                "text": f"Answer\n{done}",
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        client.setup()
+        rec = self._record(tid, full)
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "completed")
+        self.assertEqual(out.get("reply"), "Answer")
+
+    def test_duplicate_sidebar_labels_are_not_collapsed(self) -> None:
+        bridge = _SidebarDupStub([("Audit", "needs_attention"), ("Audit", None)])
+        info = bridge.list_conversations(1, include_menubar=False)
+        self.assertEqual([c["title"] for c in info["conversations"]], ["Audit", "Audit"])
+        self.assertEqual(
+            [c.get("badge") for c in info["conversations"]], ["needs_attention", None]
+        )
+
+    def test_create_retries_when_prefix_open_reports_not_found(self) -> None:
+        drv = _NotFoundOpenDriver()
+        drv.conversations = [
+            {"title": "Gemini Desktop R12 Code Review…", "pinned": False, "badge": None}
+        ]
+        drv.active_title = "Some other chat"
+        client = self._client(drv)
+        record = client.dispatch_task(
+            "Gemini Desktop R12 Code Review Part 2",
+            "hello",
+            create_if_missing=True,
+            wait_for_reply_on_create=False,
+        )
+        self.assertTrue(drv.prepared, "the dispatch must create instead of failing")
+        self.assertEqual(len(drv.submitted), 1)
+        self.assertEqual(record["status"], "in_flight")
+
+    def test_reconcile_tolerates_a_naive_timestamp(self) -> None:
+        client = self._client()
+        client.setup()
+        tid = "20261129-160001-r14rec"
+        rec = self._record(tid, "Reviewer")
+        rec["updatedAt"] = "2026-01-01T00:00:00"
+        path = client.task_file(tid)
+        gd.atomic_write_json(path, rec)
+        old = time.time() - 3 * 3600
+        os.utime(path, (old, old))
+        entries = client.reconcile_tasks(3600, apply=True)
+        self.assertEqual(entries[0]["action"], "abandon")
+        self.assertEqual(client.load_task(tid)["status"], "abandoned")
+
+    def test_task_mode_truncated_title_checks_the_chats_menu(self) -> None:
+        target = "Long Project Audit…"
+        bridge = _TaskModeAmbiguityStub(
+            ["Long Project Audit Round 1", "Long Project Audit Round 2"]
+        )
+        self.assertTrue(bridge._ellipsis_title_ambiguous(1, target))
+        single = _TaskModeAmbiguityStub(["Long Project Audit Round 1"])
+        self.assertFalse(single._ellipsis_title_ambiguous(1, target))

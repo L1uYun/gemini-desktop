@@ -1206,7 +1206,10 @@ class MacOSAXBridge:
                             try:
                                 for _btn, parsed in btns:
                                     t = parsed["title"]
-                                    if t and t not in seen_titles:
+                                    if t:
+                                        # Keep duplicate labels: two rows can render the
+                                        # same title/truncation but be different chats. The
+                                        # menu merge below still dedupes by title.
                                         seen_titles.add(t)
                                         parsed["source"] = "sidebar"
                                         items.append(parsed)
@@ -1565,7 +1568,9 @@ class MacOSAXBridge:
             try:
                 outline = self._ensure_sidebar_open(pid, win)
                 if outline is None:
-                    return False
+                    names = self._list_menubar_conversations(app_el)
+                    matches = [n for n in names if titles_ellipsis_match(n, target)]
+                    return len(matches) > 1
                 try:
                     rows = self._iter_sidebar_buttons(outline, max_items=80)
                     try:
