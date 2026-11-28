@@ -836,6 +836,11 @@ class GeminiDesktopClient:
         # re-reading lets another process insert its own step and makes both miss the target.
         with self.ui_lock():
             with focus_guard(drv, pid):
+                # set_model's preliminary read happened outside the lock; re-check now that
+                # the cycle owns the UI so a concurrent switch cannot make both miss.
+                name_now = drv.get_selected_model(pid) or ""
+                if name_now.lower() == target_l:
+                    return name_now, 0
                 for step in range(max_steps):
                     self._press_model_menu_unlocked(pairs)
                     time.sleep(0.35)
@@ -1733,6 +1738,7 @@ class GeminiDesktopClient:
         # 2. Lightweight sidebar check first (only the recent window: a full 700+ row scan
         #    costs 15s, and an in-flight task is always near the top of the sidebar).
         badge: str | None = None
+        badge_matches: list[Any] = []
         seen_titles: list[str] = []
         sidebar_titles: set[str] = set()
         sidebar_ok = False
@@ -1756,8 +1762,8 @@ class GeminiDesktopClient:
                     sidebar_titles.add(t)
                     if len(seen_titles) < 10:
                         seen_titles.append(t)
-                    if badge is None and _title_is_candidate(t):
-                        badge = c.get("badge")
+                    if _title_is_candidate(t):
+                        badge_matches.append(c.get("badge"))
 
             # Task mode hides the sidebar entirely, so the only visible listing is the Chats
             # menu (recent titles). Without this fallback every lookup degrades to comparing
@@ -1773,10 +1779,16 @@ class GeminiDesktopClient:
                         sidebar_titles.add(t)
                         if len(seen_titles) < 10 and t not in seen_titles:
                             seen_titles.append(t)
-                        if t in candidates and badge is None:
-                            badge = c.get("badge")
+                        if t in candidates:
+                            badge_matches.append(c.get("badge"))
         except Exception:
             badge = None
+            badge_matches.clear()
+
+        # A truncated title can match another chat's row; reading its badge would report the
+        # wrong chat's state (spurious needs_attention or a task stuck in_flight).
+        if len(badge_matches) == 1:
+            badge = badge_matches[0]
 
         # A title carrying the taskId survives Gemini's rewrites; try it before any alias.
         tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
@@ -1899,6 +1911,11 @@ class GeminiDesktopClient:
                 # row first so we don't burn 15s+ per stale title on full sidebar/search scans.
                 tried_recent = False
 
+                probe_markers = [tid]
+                sent_collapsed = " ".join(str(record.get("sentMessage") or "").split())
+                if len(sent_collapsed) >= 24:
+                    probe_markers.append(sent_collapsed[:120])
+
                 def _probe_recent_titles() -> None:
                     nonlocal tried_recent, ok_open, open_reason, probe, candidates
                     tried_recent = True
@@ -1910,8 +1927,10 @@ class GeminiDesktopClient:
                             continue
                         cand_probe = drv.poll_conversation(pid)
                         # Adopt a chat only if its body really carries this task's dispatch
-                        # marker; otherwise the fallback could silently address a stranger.
-                        if tid in str(cand_probe.get("text") or ""):
+                        # marker (raw mode has no taskId in the bubble, hence the sent text);
+                        # otherwise the fallback could silently address a stranger.
+                        body = " ".join(str(cand_probe.get("text") or "").split())
+                        if any(m in body for m in probe_markers):
                             ok_open = True
                             open_reason = reason_try
                             probe = cand_probe

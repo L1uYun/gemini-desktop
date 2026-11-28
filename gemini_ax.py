@@ -1083,8 +1083,13 @@ class MacOSAXBridge:
         *,
         max_items: int | None = None,
         start_row: int = 0,
+        max_rows: int | None = None,
     ) -> list[tuple[int, dict[str, Any]]]:
-        """Return retained (AXButton, parsed_label) list for sidebar conversation items."""
+        """Return retained (AXButton, parsed_label) list for sidebar conversation items.
+
+        start_row/max_rows index raw AXRows, so a fast pass and a resumed pass can tile the
+        sidebar without overlap even when filter/header rows yield no conversation item.
+        """
         rows_ref = self._copy_attr(outline_el, "AXRows") or self._copy_attr(outline_el, "AXChildren")
         if not rows_ref:
             return []
@@ -1096,7 +1101,9 @@ class MacOSAXBridge:
             if self.cf.CFGetTypeID(rows_ref) != arr_tid:
                 return []
             cnt = int(self.cf.CFArrayGetCount(rows_ref))
-            for i in range(max(0, start_row), cnt):
+            first_row = max(0, start_row)
+            stop_row = cnt if max_rows is None else min(cnt, first_row + max(0, max_rows))
+            for i in range(first_row, stop_row):
                 if max_items is not None and len(results) >= max_items:
                     break
                 row = int(self.cf.CFArrayGetValueAtIndex(rows_ref, i))
@@ -1225,10 +1232,18 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
-    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:
+    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:
+        def _stem_for(title: str) -> str:
+            for cand in (title, target_title):
+                if cand.endswith(("…", "...")):
+                    s = normalize_title_text(cand).rstrip("….").strip()
+                    if len(s) >= 10:
+                        return s
+            return ""
+
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
-            return False
+            return ""
         try:
             chat_menu = self._find_element(
                 mb,
@@ -1237,7 +1252,7 @@ class MacOSAXBridge:
                 max_depth=3,
             )
             if chat_menu is None:
-                return False
+                return ""
             try:
                 items: list[tuple[int, str]] = []
 
@@ -1261,28 +1276,30 @@ class MacOSAXBridge:
                     ]
                     chosen: int | None = None
                     expected_prefix = ""
+                    if len(exact) > 1 or len(ellipsis) > 1:
+                        # Two chats rendered as the same truncated label (or duplicate exact
+                        # names) cannot be told apart from the menu.
+                        return "ambiguous"
                     if exact:
                         chosen = exact[0][0]
+                        expected_prefix = _stem_for(exact[0][1])
                     elif len(ellipsis) == 1:
                         chosen = ellipsis[0][0]
-                        for cand in (ellipsis[0][1], target_title):
-                            if cand.endswith(("…", "...")):
-                                stem = normalize_title_text(cand).rstrip("….").strip()
-                                if len(stem) >= 10:
-                                    expected_prefix = stem
-                                    break
+                        expected_prefix = _stem_for(ellipsis[0][1])
                     if chosen is None:
-                        return False
+                        return ""
                     # AXMenuItem presses can report a non-zero code while still switching;
                     # only an observed title change counts. Truncated labels are ambiguous
                     # unless exactly one menu item matches, same as the sidebar.
-                    return self._press_and_confirm_title(
+                    if self._press_and_confirm_title(
                         pid,
                         chosen,
                         target_title,
                         expected_prefix=expected_prefix,
                         timeout_s=0.8,
-                    )
+                    ):
+                        return "menubar"
+                    return ""
                 finally:
                     for el, _ in items:
                         self.cf.CFRelease(el)
@@ -1419,7 +1436,7 @@ class MacOSAXBridge:
                         return True
                     for attr in ("AXTitle", "AXDescription", "AXValue"):
                         val = self._get_str(el, attr).strip()
-                        if val and parse_sidebar_row_label(val)["title"] == target_title:
+                        if val and titles_equal(parse_sidebar_row_label(val)["title"], target_title):
                             return True
                     return False
 
@@ -1439,9 +1456,36 @@ class MacOSAXBridge:
                         self.cf.CFRelease(wins_ref)
                 if hit is None:
                     hit = self._find_element(win_el, _is_match, skip_outline=False, max_depth=14, max_nodes=900)
+                if hit is None and target_title.endswith(("…", "...")):
+                    # The overlay lists every chat sharing the visible prefix; pressing the
+                    # first one would silently open the wrong chat. Walk the dedicated result
+                    # rows and accept only a unique match.
+                    wins_ref = self._copy_attr(app_el, "AXWindows")
+                    roots: list[int] = []
+                    if wins_ref:
+                        try:
+                            if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
+                                roots = [
+                                    int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                                    for i in range(int(self.cf.CFArrayGetCount(wins_ref)))
+                                ]
+                        finally:
+                            self.cf.CFRelease(wins_ref)
+                    roots.append(win_el)
+                    unique, ambiguous = self._unique_search_row(roots, target_title)
+                    if ambiguous:
+                        return False
+                    hit = unique
                 if hit is not None:
                     try:
-                        if self._press_and_confirm_title(pid, hit, target_title, timeout_s=0.8):
+                        expected = ""
+                        if target_title.endswith(("…", "...")):
+                            expected = normalize_title_text(target_title).rstrip("….").strip()
+                            if len(expected) < 10:
+                                expected = ""
+                        if self._press_and_confirm_title(
+                            pid, hit, target_title, expected_prefix=expected, timeout_s=0.8
+                        ):
                             return True
                     finally:
                         self.cf.CFRelease(hit)
@@ -1452,6 +1496,42 @@ class MacOSAXBridge:
             if not _close_search():
                 print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
+
+    def _unique_search_row(self, roots: list[int], target_title: str) -> tuple[int | None, bool]:
+        """Return (retained search row, ambiguous) for a truncated target.
+
+        Only elements whose AXIdentifier starts with ``gemini_search_row_`` count: generic
+        title text would match several result rows and pressing one is not the row action.
+        """
+        found: list[int] = []
+
+        def _collect(el: int, role: str) -> bool:
+            if not self._get_str(el, "AXIdentifier").startswith("gemini_search_row_"):
+                return False
+            raw = self._get_str(el, "AXDescription").strip() or self._get_str(
+                el, "AXTitle"
+            ).strip()
+            desc = parse_sidebar_row_label(raw)["title"] if raw else ""
+            if desc and titles_ellipsis_match(desc, target_title):
+                if not any(self.cf.CFEqual(el, other) for other in found):
+                    self.cf.CFRetain(el)
+                    found.append(el)
+            return False
+
+        try:
+            for root in roots:
+                self._walk(root, _collect, skip_outline=False, max_depth=14, max_nodes=900)
+                if found:
+                    break
+            if len(found) > 1:
+                for el in found:
+                    self.cf.CFRelease(el)
+                return None, True
+            return (found[0] if found else None), False
+        except Exception:
+            for el in found:
+                self.cf.CFRelease(el)
+            raise
 
     def _ellipsis_title_ambiguous(self, pid: int, target: str) -> bool:
         """True when the sidebar lists more than one title matching an ellipsized target."""
@@ -1584,6 +1664,7 @@ class MacOSAXBridge:
 
                         def _try_press_in_batch(
                             batch: list[tuple[int, dict[str, Any]]],
+                            press: bool = True,
                         ) -> str:
                             def _stem(row_title: str) -> str:
                                 # Either side can be ellipsized: Gemini truncates long
@@ -1605,48 +1686,70 @@ class MacOSAXBridge:
                                 elif titles_ellipsis_match(row_title, target):
                                     ellipsis_hits.append((btn, row_title))
 
-                            # Several rows carrying the same truncated label are different
-                            # chats Gemini rendered identically; pressing the first would
-                            # silently address the wrong one.
-                            if len(exact_hits) > 1 and exact_hits[0][1].endswith(("…", "...")):
+                            # Several rows carrying the same label are different chats Gemini
+                            # rendered identically; pressing the first would silently address
+                            # the wrong one, and later fallbacks could see only one of them.
+                            if len(exact_hits) > 1 or len(ellipsis_hits) > 1:
+                                return "ambiguous" if press else "match_found"
+                            if not exact_hits and not ellipsis_hits:
                                 return ""
+                            if not press:
+                                return "match_found"
 
-                            # Exact labels always win, and a failed press must not abort the
-                            # scan before later exact hits: an ellipsized row that merely
-                            # shares the prefix must never preempt the real match.
-                            for btn, row_title in exact_hits:
-                                stem = _stem(row_title)
-                                if _press_and_verify(btn, stem):
+                            if len(exact_hits) == 1:
+                                stem = _stem(exact_hits[0][1])
+                                if _press_and_verify(exact_hits[0][0], stem):
                                     return "sidebar_ellipsis" if stem else "sidebar"
+                                # A unique row matched but the press did not switch. Any
+                                # further matching row (in the resumed scan) would make the
+                                # target ambiguous, so the caller must know one was seen.
+                                return "candidate_unpressed"
 
-                            # Truncated labels are only safe when the batch holds exactly one
-                            # candidate; two chats sharing a stem cannot be told apart.
                             if len(ellipsis_hits) == 1:
                                 if _press_and_verify(
                                     ellipsis_hits[0][0], _stem(ellipsis_hits[0][1])
                                 ):
                                     return "sidebar_ellipsis"
+                                return "candidate_unpressed"
                             return ""
 
-                        # Fast pass: check top 80 recent conversations (~40ms) before scanning full history
-                        fast_btns = self._iter_sidebar_buttons(outline, max_items=80)
+                        # Fast pass: check the first 80 sidebar rows (~40ms) before the rest.
+                        fast_btns = self._iter_sidebar_buttons(
+                            outline, max_items=80, max_rows=80
+                        )
+                        fast_result = ""
                         try:
-                            method = _try_press_in_batch(fast_btns)
+                            fast_result = _try_press_in_batch(fast_btns)
                         finally:
                             for btn, _ in fast_btns:
                                 self.cf.CFRelease(btn)
+                        if fast_result == "ambiguous":
+                            return False, "ambiguous_title"
+                        if fast_result in ("sidebar", "sidebar_ellipsis"):
+                            method = fast_result
 
-                        if deep and not method and len(fast_btns) >= 80:
-                            # The first 80 rows were just checked; resume after them instead of
-                            # re-parsing the whole sidebar from row 0.
+                        if deep and not method:
+                            # The first 80 raw rows were just checked; resume after them instead
+                            # of re-parsing the whole sidebar from row 0.
                             all_btns = self._iter_sidebar_buttons(
                                 outline, max_items=None, start_row=80
                             )
                             try:
-                                method = _try_press_in_batch(all_btns)
+                                deep_result = _try_press_in_batch(
+                                    all_btns, press=fast_result != "candidate_unpressed"
+                                )
                             finally:
                                 for btn, _ in all_btns:
                                     self.cf.CFRelease(btn)
+                            if fast_result == "candidate_unpressed":
+                                # The fast pass's unique match failed to switch; a match
+                                # deeper in the list means two rows answer to this title.
+                                if deep_result == "match_found":
+                                    return False, "ambiguous_title"
+                            elif deep_result == "ambiguous":
+                                return False, "ambiguous_title"
+                            elif deep_result in ("sidebar", "sidebar_ellipsis"):
+                                method = deep_result
                     finally:
                         self.cf.CFRelease(outline)
 
@@ -1655,7 +1758,10 @@ class MacOSAXBridge:
                 # The search overlay is the slow, stateful fallback: only the deep (last)
                 # candidate pays for it.
                 if not method:
-                    if self._press_menubar_conversation(app_el, pid, target):
+                    menu_result = self._press_menubar_conversation(app_el, pid, target)
+                    if menu_result == "ambiguous":
+                        return False, "ambiguous_title"
+                    if menu_result == "menubar":
                         method = "menubar"
 
                 if deep and not method:

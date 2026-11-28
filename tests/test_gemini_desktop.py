@@ -1414,7 +1414,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
     def _ensure_sidebar_open(self, pid: int, win: int):  # type: ignore[override]
         return 3 if self.has_sidebar else None
 
-    def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0):  # type: ignore[override]
+    def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0, max_rows=None):  # type: ignore[override]
         return [(100 + i, {"title": row}) for i, row in enumerate(self.rows)]
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
@@ -1422,13 +1422,13 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         self.pressed_els.append(el)
         return -25205
 
-    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:  # type: ignore[override]
+    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:  # type: ignore[override]
         self.menu_calls += 1
         if self.menu_ok:
             self.pressed = True
             self.after_title = target_title
-            return True
-        return False
+            return "menubar"
+        return ""
 
     def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> bool:  # type: ignore[override]
         self.search_calls += 1
@@ -1822,7 +1822,9 @@ class TestR5Regressions(unittest.TestCase):
     def test_chats_menu_accepts_a_truncated_target(self) -> None:
         full = "A very long conversation title that continues"
         bridge = _MenuStub(full)
-        self.assertTrue(bridge._press_menubar_conversation(1, 2, "A very long conversation title…"))
+        self.assertEqual(
+            bridge._press_menubar_conversation(1, 2, "A very long conversation title…"), "menubar"
+        )
 
 
 class _MenuOpenStub(_OpenStub):
@@ -1832,11 +1834,11 @@ class _MenuOpenStub(_OpenStub):
         super().__init__(has_sidebar=False, menu_ok=True)
         self.full_title = full_title
 
-    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> bool:  # type: ignore[override]
+    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:  # type: ignore[override]
         self.menu_calls += 1
         self.pressed = True
         self.after_title = self.full_title
-        return True
+        return "menubar"
 
 
 class _PrepareOrderStub(gd.gemini_ax.MacOSAXBridge):
@@ -2254,8 +2256,8 @@ class TestR8Regressions(unittest.TestCase):
         bridge = _MenuMultiStub(
             ["Very Long Project Audit Round 1", "Very Long Project Audit Round 2"]
         )
-        self.assertFalse(
-            bridge._press_menubar_conversation(1, 2, "Very Long Project Audit…")
+        self.assertEqual(
+            bridge._press_menubar_conversation(1, 2, "Very Long Project Audit…"), "ambiguous"
         )
         self.assertFalse(bridge.pressed)
 
@@ -2444,3 +2446,204 @@ class TestR9Regressions(unittest.TestCase):
             client.create_chat("New Chat", rename=False, wait_for_reply=False)
         self.assertEqual(ctx.exception.exit_code, gd.EXIT_NEEDS_ATTENTION)
         self.assertEqual(ctx.exception.code, "needs_attention")
+
+
+class _PagedOpenStub(_OpenStub):
+    """open_conversation double whose sidebar is scanned in fast (80) and deep batches."""
+
+    def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0, max_rows=None):  # type: ignore[override]
+        first = max(0, start_row)
+        stop = len(self.rows) if max_rows is None else min(len(self.rows), first + max_rows)
+        rows = self.rows[first:stop]
+        if max_items is not None:
+            rows = rows[:max_items]
+        return [(1000 + first + i, {"title": row}) for i, row in enumerate(rows)]
+
+
+class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
+    """Search-overlay double: only gemini_search_row_* elements are real result rows."""
+
+    def __init__(self, nodes: list[tuple[int, str, str]]) -> None:
+        self.nodes = nodes
+        self.released: list[int] = []
+        self.cf = types.SimpleNamespace(
+            CFRelease=self.released.append,
+            CFRetain=lambda ref: None,
+            CFEqual=lambda a, b: a == b,
+        )
+
+    def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
+        for el, _ident, _desc in self.nodes:
+            visitor(el, "AXButton")
+        return False
+
+    def _get_str(self, el, name):  # type: ignore[override]
+        for node_el, ident, desc in self.nodes:
+            if node_el != el:
+                continue
+            if name == "AXIdentifier":
+                return ident
+            if name == "AXDescription":
+                return desc
+        return ""
+
+
+class TestR10Regressions(unittest.TestCase):
+    """Guards for the tenth independent review: ambiguity must stop every route, and raw
+    dispatches must be re-found by their sent text, not an absent taskId."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_fast_batch_duplicate_exact_titles_stop_before_the_menu(self) -> None:
+        bridge = _OpenStub(
+            has_sidebar=True,
+            rows=["Same Title", "Same Title"],
+            after_title="Same Title",
+        )
+        ok, reason = bridge.open_conversation(1, "Same Title", deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+        self.assertEqual(bridge.pressed_els, [])
+        self.assertEqual(bridge.menu_calls, 0)
+
+    def test_deep_batch_second_match_after_a_failed_press_is_ambiguous(self) -> None:
+        rows = ["Same Title", *[f"Filler chat {i}" for i in range(1, 80)], "Same Title"]
+        bridge = _PagedOpenStub(has_sidebar=True, rows=rows)
+        ok, reason = bridge.open_conversation(1, "Same Title", deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+        # Only the fast pass's unique row was pressed; the deep duplicate was not.
+        self.assertEqual(len(bridge.pressed_els), 1)
+        self.assertEqual(bridge.menu_calls, 0)
+
+    def test_chats_menu_duplicate_exact_titles_are_ambiguous(self) -> None:
+        bridge = _MenuMultiStub(["Same Title", "Same Title"])
+        self.assertEqual(bridge._press_menubar_conversation(1, 2, "Same Title"), "ambiguous")
+        self.assertFalse(bridge.pressed)
+
+    def test_badge_from_an_ambiguous_truncated_title_is_not_trusted(self) -> None:
+        target = "A very long conversation title…"
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": "A very long conversation title Round 1…", "pinned": False, "badge": "needs_attention"},
+            {"title": "A very long conversation title Round 2…", "pinned": False, "badge": None},
+        ]
+        drv.active_title = "Other chat"
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-120000-r10bad"
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": target,
+            "requestedChat": target,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertNotEqual(out.get("status"), "needs_attention")
+        self.assertEqual(out.get("lastLookupError"), "conversation_not_found")
+
+    def test_raw_create_probe_adopts_a_chat_by_the_sent_message(self) -> None:
+        sent = (
+            "Please audit the raw dispatch path and report every concrete issue "
+            "you can prove, with file and line references."
+        )
+        body = f"Echo: {sent}\n\nNo task id is present in this bubble."
+        drv = FakeAXDriver()
+        drv.conversations = [{"title": "Renamed Raw Chat", "pinned": False, "badge": None}]
+        drv.active_title = "Other chat"
+        drv.poll_states["Renamed Raw Chat"] = [
+            {
+                "has_window": True,
+                "window_title": "Renamed Raw Chat",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": [body],
+                "text": body,
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-120001-r10raw"
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Auto Title",
+            "requestedChat": "Auto Title",
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": True,
+            "sentMessage": sent,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(drv.active_title, "Renamed Raw Chat")
+        self.assertIsNone(out.get("lastLookupError"))
+        self.assertIn("Renamed Raw Chat", client.resolve_chat_titles("Auto Title"))
+
+    def test_search_rows_for_a_truncated_target_must_be_unique(self) -> None:
+        target = "Very Long Project Audit…"
+        stub = _SearchRowStub(
+            [
+                (1, "gemini_search_row_1", "Very Long Project Audit Round 1"),
+                (2, "gemini_search_row_2", "Very Long Project Audit Round 2"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], target)
+        self.assertIsNone(hit)
+        self.assertTrue(ambiguous)
+        self.assertEqual(sorted(stub.released), [1, 2])
+
+    def test_search_row_is_used_only_when_it_is_alone(self) -> None:
+        target = "Very Long Project Audit…"
+        stub = _SearchRowStub(
+            [
+                (1, "", "Very Long Project Audit Round 1"),  # generic title text
+                (2, "gemini_search_row_2", "Very Long Project Audit Round 1"),
+            ]
+        )
+        hit, ambiguous = stub._unique_search_row([9], target)
+        self.assertEqual(hit, 2)
+        self.assertFalse(ambiguous)
+        self.assertEqual(stub.released, [])
+
+    def test_model_cycle_returns_zero_steps_when_already_on_target(self) -> None:
+        drv = FakeAXDriver()
+        drv.model = "Neon"
+        client = self._client(drv)
+        with patch.object(gd.GeminiDesktopClient, "_press_model_menu_unlocked", autospec=True) as press:
+            name, steps = client._cycle_model_to("Neon")
+        self.assertEqual((name, steps), ("Neon", 0))
+        press.assert_not_called()
+
+    def test_model_cycle_still_switches_when_started_elsewhere(self) -> None:
+        drv = FakeAXDriver()
+        drv.model = "Hydrogen"
+        client = self._client(drv)
+
+        def fake_press(_instance: object, pairs) -> None:
+            idx = drv.model_cycle.index(drv.model)
+            drv.model = drv.model_cycle[(idx + 1) % len(drv.model_cycle)]
+
+        with patch.object(gd.GeminiDesktopClient, "_press_model_menu_unlocked", autospec=True, side_effect=fake_press):
+            name, steps = client._cycle_model_to("Oxygen")
+        self.assertEqual((name, steps), ("Oxygen", 2))
