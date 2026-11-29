@@ -74,6 +74,8 @@ gemini-desktop poll <taskId> --wait --timeout 600 --out /abs/path/to/reply.md --
 ```
 
 在支持后台命令的 harness 里，把 `poll --wait` 直接放后台跑；不要前台重复执行同一个 `ask`。
+可以向不同对话同时派多个 `--no-wait` 任务并交替 `poll`：窗口被切走后 Gemini 仍会继续生成（实测）；
+同一个对话不要并发发送。
 
 **常规操作不抢前台焦点是硬要求**：所有 UI 操作都走 Accessibility（`AXValue` 注入 + `AXPress`），不激活 `Gemini.app`、不移动真鼠标；窗口若原本隐藏会保持隐藏。例外只有关闭窗口后的恢复和显式 `--rename`，这两条路径可能让 Gemini 露头，`focus_guard` 会尝试把原前台应用切回；受 macOS 14+ 协作激活限制，切回是尽力而为。实测一次完整的「新建对话 → 发消息 → 取回回复」流程，以 5ms 间隔采样 2314 次前台应用，Gemini 成为前台 0 次。
 
