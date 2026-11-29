@@ -213,6 +213,49 @@ def titles_ellipsis_match(a: str, b: str) -> bool:
     return False
 
 
+def titles_match(expected: str, actual: str) -> bool:
+    """Accept an exact, normalized, whitespace-collapsed multi-line, or ellipsized title.
+
+    Gemini rewrites auto titles several times and wraps multi-line ones in curly quotes;
+    every entry point compares titles by this one rule.
+    """
+    if not actual:
+        return False
+    if actual == expected:
+        return True
+    norm_expected = normalize_title_text(expected)
+    norm_actual = normalize_title_text(actual)
+    if norm_actual and norm_actual == norm_expected:
+        return True
+    if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
+        if re.sub(r"\s+", "", norm_actual) == re.sub(r"\s+", "", norm_expected) and norm_actual:
+            return True
+    return titles_ellipsis_match(actual, expected)
+
+
+def classify_title_hits(
+    items: list[tuple[Any, str]], target: str
+) -> tuple[list[tuple[Any, str]], list[tuple[Any, str]], bool]:
+    """Split (element, title) rows into exact and ellipsized hits, and flag ambiguity.
+
+    Exact rows are never also counted as ellipsis hits. For a truncated target every
+    matching row (exact or prefix) is a candidate, so two of them are ambiguous; for a
+    full target a unique exact row wins and deeper prefix rows are different chats.
+    """
+    exact: list[tuple[Any, str]] = []
+    ellipsis: list[tuple[Any, str]] = []
+    for el, title in items:
+        if titles_equal(title, target):
+            exact.append((el, title))
+        elif titles_ellipsis_match(title, target):
+            ellipsis.append((el, title))
+    if target.endswith(("…", "...")):
+        ambiguous = len({el for el, _ in exact} | {el for el, _ in ellipsis}) > 1
+    else:
+        ambiguous = len(exact) > 1 or (not exact and len(ellipsis) > 1)
+    return exact, ellipsis, ambiguous
+
+
 # Search result labels append a relative time after the title ("…、40秒钟", "…、昨天").
 # Only strip shapes that really look like a time, so a title containing "、" survives.
 _SEARCH_TIME_SUFFIX_RE = re.compile(
@@ -1270,26 +1313,9 @@ class MacOSAXBridge:
 
                 try:
                     self._walk(chat_menu, _collect, skip_outline=False, max_depth=4)
-                    exact = [
-                        (el, title) for el, title in items if titles_equal(title, target_title)
-                    ]
-                    ellipsis = [
-                        (el, title)
-                        for el, title in items
-                        if titles_ellipsis_match(title, target_title)
-                    ]
+                    exact, ellipsis, ambiguous = classify_title_hits(items, target_title)
                     chosen: int | None = None
                     expected_prefix = ""
-                    target_truncated = target_title.endswith(("…", "..."))
-                    if target_truncated:
-                        # An exact item is also an ellipsis match of the same truncated text;
-                        # merge by element so "exact + another prefix row" stays ambiguous.
-                        candidates = {el for el, _ in exact} | {el for el, _ in ellipsis}
-                        ambiguous = len(candidates) > 1
-                    else:
-                        # A unique exact item always wins; other chats merely truncating to a
-                        # shared prefix are not candidates for this full title.
-                        ambiguous = len(exact) > 1 or (not exact and len(ellipsis) > 1)
                     if ambiguous:
                         return "ambiguous"
                     if exact:
@@ -1782,29 +1808,12 @@ class MacOSAXBridge:
                                         return s
                                 return ""
 
-                            exact_hits: list[tuple[int, str]] = []
-                            ellipsis_hits: list[tuple[int, str]] = []
-                            for btn, parsed in batch:
-                                row_title = parsed["title"]
-                                if row_title == target or titles_equal(row_title, target):
-                                    exact_hits.append((btn, row_title))
-                                elif titles_ellipsis_match(row_title, target):
-                                    ellipsis_hits.append((btn, row_title))
-
-                            # Several rows carrying the same label are different chats Gemini
-                            # rendered identically; pressing the first would silently address
-                            # the wrong one, and later fallbacks could see only one of them.
-                            target_truncated = target.endswith(("…", "..."))
-                            if target_truncated:
-                                ambiguous = bool(
-                                    len(exact_hits) > 1
-                                    or len(ellipsis_hits) > 1
-                                    or (exact_hits and ellipsis_hits)
-                                )
-                            else:
-                                ambiguous = len(exact_hits) > 1 or (
-                                    not exact_hits and len(ellipsis_hits) > 1
-                                )
+                            # Several rows carrying the same label are different chats
+                            # Gemini rendered identically; pressing the first would silently
+                            # address the wrong one.
+                            exact_hits, ellipsis_hits, ambiguous = classify_title_hits(
+                                [(btn, parsed["title"]) for btn, parsed in batch], target
+                            )
                             if ambiguous:
                                 if press:
                                     return "ambiguous"
@@ -2496,26 +2505,16 @@ class MacOSAXBridge:
                     def _scan(max_items: int | None, wanted: str) -> int | None:
                         btns = self._iter_sidebar_buttons(outline, max_items=max_items)
                         try:
-                            exact = [
-                                btn
-                                for btn, parsed in btns
-                                if parsed["title"] == wanted
-                                or titles_equal(parsed["title"], wanted)
-                            ]
-                            ellipsis = [
-                                btn
-                                for btn, parsed in btns
-                                if titles_ellipsis_match(parsed["title"], wanted)
-                            ]
+                            exact, ellipsis, ambiguous = classify_title_hits(
+                                [(btn, parsed["title"]) for btn, parsed in btns], wanted
+                            )
                             # A rename must never guess: one exact row, or exactly one
-                            # truncated match when no exact row exists. For a truncated
-                            # target the exact row is also an ellipsis match, so any second
-                            # prefix row makes the choice ambiguous.
-                            if wanted.endswith(("…", "...")) and len(ellipsis) > 1:
+                            # truncated match when no exact row exists.
+                            if ambiguous:
                                 return None
-                            chosen = exact[0] if len(exact) == 1 else None
+                            chosen = exact[0][0] if len(exact) == 1 else None
                             if chosen is None and not exact and len(ellipsis) == 1:
-                                chosen = ellipsis[0]
+                                chosen = ellipsis[0][0]
                             if chosen is not None:
                                 self.cf.CFRetain(chosen)
                             return chosen

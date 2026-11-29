@@ -825,10 +825,10 @@ class TestFocusGuard(unittest.TestCase):
 class TestTitleAddressing(unittest.TestCase):
     def test_title_matches_normalizes_quotes_and_newlines(self) -> None:
         self.assertTrue(
-            gd.GeminiDesktopClient._title_matches("gemini-desktop 闪烁修复", "“gemini-desktop\n闪烁修复”")
+            gd.gemini_ax.titles_match("gemini-desktop 闪烁修复", "“gemini-desktop\n闪烁修复”")
         )
-        self.assertTrue(gd.GeminiDesktopClient._title_matches("修复闪烁", "「修复\n闪烁」"))
-        self.assertFalse(gd.GeminiDesktopClient._title_matches("修复闪烁", "完全不同的标题"))
+        self.assertTrue(gd.gemini_ax.titles_match("修复闪烁", "「修复\n闪烁」"))
+        self.assertFalse(gd.gemini_ax.titles_match("修复闪烁", "完全不同的标题"))
 
     def test_titles_containing_task_id(self) -> None:
         tid = "20261128-092519-d377bc"
@@ -1755,7 +1755,7 @@ class TestR5Regressions(unittest.TestCase):
         self.assertNotIn("a" * 400_000, clipped)
 
     def test_ellipsis_matching_works_both_ways_but_needs_an_ellipsis(self) -> None:
-        m = gd.GeminiDesktopClient._title_matches
+        m = gd.gemini_ax.titles_match
         self.assertTrue(m("A very long conversation title", "A very long…"))
         self.assertTrue(m("A very long…", "A very long conversation title"))
         self.assertFalse(m("Project Alpha v2", "Project Alpha"))
@@ -1902,7 +1902,7 @@ class TestR6Regressions(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(method, "menubar")
         self.assertTrue(
-            gd.GeminiDesktopClient._title_matches(
+            gd.gemini_ax.titles_match(
                 "A very long conversation title…", full
             )
         )
@@ -3906,3 +3906,27 @@ class TestR21Regressions(unittest.TestCase):
         self.assertEqual(method, "sidebar")
         self.assertEqual(len(bridge.scans), 1, "a fast hit must not walk rows beyond 80")
         self.assertEqual(bridge.scans[0][0], 0)
+
+
+class TestR22Architecture(unittest.TestCase):
+    """The shared title classifier and clock helper must keep the route-specific rules."""
+
+    def test_classify_title_hits_keeps_exact_and_prefix_rules(self) -> None:
+        classify = gd.gemini_ax.classify_title_hits
+        exact, ellipsis, ambiguous = classify(
+            [(1, "Weekly Review"), (2, "Weekly Rev…")], "Weekly Review"
+        )
+        self.assertEqual([el for el, _ in exact], [1])
+        self.assertEqual([el for el, _ in ellipsis], [2])
+        self.assertFalse(ambiguous, "a unique exact row wins over a longer chat's prefix")
+        truncated = "A very long conversation title…"
+        exact, _, ambiguous = classify([(1, truncated), (2, truncated)], truncated)
+        self.assertEqual(len(exact), 2)
+        self.assertTrue(ambiguous, "two rows with the same truncated label are ambiguous")
+
+    def test_iso_age_seconds_returns_none_for_malformed_values(self) -> None:
+        self.assertIsNone(gd.iso_age_seconds("not-a-time"))
+        self.assertIsNone(gd.iso_age_seconds(None))
+        age = gd.iso_age_seconds(gd.now_iso())
+        self.assertIsNotNone(age)
+        self.assertGreaterEqual(age, 0)

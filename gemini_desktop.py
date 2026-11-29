@@ -108,6 +108,19 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
+def iso_age_seconds(stamp: Any) -> float | None:
+    """Seconds since an ISO timestamp; None when it is missing or malformed.
+
+    A naive ISO value makes subtraction raise TypeError (not ValueError); both mean the
+    clock cannot be trusted, and callers either repair the record or fall back to mtime.
+    """
+    try:
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - when).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
 def make_task_id() -> str:
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
     return f"{stamp}-{secrets.token_hex(3)}"
@@ -1105,11 +1118,8 @@ class GeminiDesktopClient:
             if not tid or not TASK_ID_RE.fullmatch(tid):
                 continue
             stamp = rec.get("updatedAt") or rec.get("createdAt")
-            try:
-                when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
-                age_s = (now - when).total_seconds()
-            except (TypeError, ValueError):
-                # Covers a naive ISO value too: subtraction raises TypeError, not ValueError.
+            age_s = iso_age_seconds(stamp)
+            if age_s is None:
                 age_s = (
                     now - datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
                 ).total_seconds()
@@ -1140,11 +1150,8 @@ class GeminiDesktopClient:
                     if (self.state_dir / "outbox" / f"{tid}.json").exists():
                         return False
                     stamp2 = current.get("updatedAt") or current.get("createdAt")
-                    try:
-                        when2 = datetime.fromisoformat(str(stamp2).replace("Z", "+00:00"))
-                        return (datetime.now(timezone.utc) - when2).total_seconds() >= _cutoff
-                    except (TypeError, ValueError):
-                        return True
+                    age_s2 = iso_age_seconds(stamp2)
+                    return True if age_s2 is None else age_s2 >= _cutoff
 
                 updated = self.update_task(
                     tid,
@@ -1284,31 +1291,6 @@ class GeminiDesktopClient:
                 out.append(t)
         return out
 
-    @classmethod
-    def _title_matches(cls, expected: str, actual: str) -> bool:
-        """Accept an exact window title, a normalized variant, or the truncated sidebar prefix/ellipsis.
-
-        Gemini rewrites auto titles several times and wraps multi-line ones in curly quotes,
-        so every entry point must use this same rule.
-        """
-        if not actual:
-            return False
-        if actual == expected:
-            return True
-        norm_expected = gemini_ax.normalize_title_text(expected)
-        norm_actual = gemini_ax.normalize_title_text(actual)
-        if norm_actual and norm_actual == norm_expected:
-            return True
-        if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
-            # Gemini wraps multi-line auto titles; whitespace at the line breaks is not part
-            # of the name, so compare again with all whitespace removed.
-            if re.sub(r"\s+", "", norm_actual) == re.sub(r"\s+", "", norm_expected) and norm_actual:
-                return True
-        # Either side may be the truncated one, and any open route (sidebar, Chats menu,
-        # search) can report the match. Require an actual ellipsis so that an unrelated
-        # shorter title is not accepted as a prefix collision.
-        return gemini_ax.titles_ellipsis_match(actual, expected)
-
     @staticmethod
     def _poll_starts_with_seed(poll: dict[str, Any], seed: str) -> bool:
         """True when the transcript's first bubble is exactly the seed prompt we sent."""
@@ -1364,7 +1346,7 @@ class GeminiDesktopClient:
                 last_reason = reason
                 continue
             actual = drv.get_window_title(pid) or ""
-            if not self._title_matches(cand, actual):
+            if not gemini_ax.titles_match(cand, actual):
                 last_reason = "title_verification_failed"
                 continue
             if not marker or any(gemini_ax.titles_equal(t, cand) for t in own_exact):
@@ -1381,11 +1363,8 @@ class GeminiDesktopClient:
         created = record.get("createdAt")
         if not isinstance(created, str):
             return False
-        try:
-            ts = datetime.fromisoformat(created.replace("Z", "+00:00"))
-            return (datetime.now(timezone.utc) - ts).total_seconds() <= window_sec
-        except (TypeError, ValueError):
-            return False
+        age_s = iso_age_seconds(created)
+        return age_s is not None and age_s <= window_sec
 
     def _recent_chat_titles(self, drv: Any, pid: int, limit: int = 5) -> list[str]:
         """Recent unpinned chat titles, falling back to the Chats menu in Task mode.
@@ -1447,7 +1426,7 @@ class GeminiDesktopClient:
                     raise GeminiCLIError(reason, f"Failed to open chat '{chat_title}': {reason}")
             poll = drv.poll_conversation(pid)
         actual = str(poll.get("window_title") or "")
-        if titles and not any(self._title_matches(t, actual) for t in titles):
+        if titles and not any(gemini_ax.titles_match(t, actual) for t in titles):
             raise GeminiCLIError(
                 "title_verification_failed",
                 f"Expected window title '{chat_title}', got '{actual}'.",
@@ -1613,7 +1592,7 @@ class GeminiDesktopClient:
                                 for e in existing
                             )
                             found = exact_found or any(
-                                self._title_matches(w, e)
+                                gemini_ax.titles_match(w, e)
                                 for w in wanted
                                 for e in existing
                             )
@@ -1695,7 +1674,7 @@ class GeminiDesktopClient:
                             fresh_chat
                             and active_title
                             and active_title not in gemini_ax.NEW_CHAT_TITLES
-                            and not self._title_matches(chat_title, active_title)
+                            and not gemini_ax.titles_match(chat_title, active_title)
                             and not seed_matches
                         ):
                             # The chat created moments ago is no longer the active window: another
@@ -1715,7 +1694,7 @@ class GeminiDesktopClient:
                             if (
                                 active_title
                                 and active_title not in gemini_ax.NEW_CHAT_TITLES
-                                and not self._title_matches(chat_title, active_title)
+                                and not gemini_ax.titles_match(chat_title, active_title)
                             ):
                                 raise GeminiCLIError(
                                     "fresh_chat_lost",
@@ -1729,7 +1708,7 @@ class GeminiDesktopClient:
                                 # Seen live on our own window; no need to wait again after
                                 # the send to confirm a title exists.
                                 title_confirmed = True
-                        elif not self._title_matches(chat_title, active_title):
+                        elif not gemini_ax.titles_match(chat_title, active_title):
                             raise GeminiCLIError(
                                 "title_verification_failed",
                                 f"Expected '{chat_title}', active window is '{active_title}'.",
@@ -1948,7 +1927,7 @@ class GeminiDesktopClient:
 
         def _title_is_candidate(title: str) -> bool:
             return bool(title) and any(
-                self._title_matches(c, title) for c in candidates
+                gemini_ax.titles_match(c, title) for c in candidates
             )
 
         try:
@@ -1993,7 +1972,7 @@ class GeminiDesktopClient:
 
         def _title_is_own(title: str) -> bool:
             return bool(title) and any(
-                self._title_matches(c, title) for c in own_titles
+                gemini_ax.titles_match(c, title) for c in own_titles
             )
 
         # Only badges from rows that are this task's own titles (current title, titles it
@@ -2079,10 +2058,8 @@ class GeminiDesktopClient:
             _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
             return record
         if idle_wall and effective_grace > 0 and not needs_attention_now:
-            try:
-                since = datetime.fromisoformat(str(idle_wall).replace("Z", "+00:00"))
-                elapsed = (datetime.now(timezone.utc) - since).total_seconds()
-            except (TypeError, ValueError):
+            elapsed = iso_age_seconds(idle_wall)
+            if elapsed is None:
                 # A corrupt timestamp parses as elapsed 0 on every poll; rewrite it so the
                 # grace window can actually elapse instead of holding the task forever.
                 _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
@@ -2179,7 +2156,7 @@ class GeminiDesktopClient:
             return _record_lookup_failure(open_reason or "conversation_not_found")
 
         active_now = str(poll.get("window_title") or "")
-        matched = any(self._title_matches(t, active_now) for t in candidates)
+        matched = any(gemini_ax.titles_match(t, active_now) for t in candidates)
         body_text = " ".join(str(poll.get("text") or "").split())
         if not matched and not (task_marker and task_marker in body_text):
             # Gemini can rewrite the title again after we opened it; the taskId embedded in
@@ -2319,10 +2296,8 @@ class GeminiDesktopClient:
         same_text = bool(record.get("lastReplyHash")) and record.get("lastReplyHash") == reply_hash
         if same_text and stable_since_iso:
             stable_count += 1
-            try:
-                since = datetime.fromisoformat(stable_since_iso.replace("Z", "+00:00"))
-                elapsed_stable = (datetime.now(timezone.utc) - since).total_seconds()
-            except (TypeError, ValueError):
+            elapsed_stable = iso_age_seconds(stable_since_iso)
+            if elapsed_stable is None:
                 stable_count = 1
                 elapsed_stable = 0.0
                 # Same repair as idleSince: without rewriting the corrupt value the task
