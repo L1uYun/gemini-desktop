@@ -11,102 +11,37 @@ import ctypes
 import ctypes.util
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import threading
 import time
 from typing import Any, Callable
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
 
-NEW_CHAT_TITLES = frozenset({"新对话", "New chat", "New Chat", ""})
-SENTINEL_PREFIXES = ("[[GEMINI_CLI_", "[[T3_BRIDGE_")
-SIDEBAR_STATIC_LABELS = frozenset({
-    "库", "图片", "已排定", "学生", "更多", "笔记本", "项目", "排程", "技能",
-    "Library", "Images", "Scheduled", "Students", "More", "Notebooks",
-    "Projects", "Schedules", "Skills",
-})
-CHROME_TEXTS = frozenset({
-    "Gemini 是 AI，可能会出错。",
-    "Gemini is AI and can make mistakes.",
-    "问问 Gemini",
-    "分配任务",
-    "描述任务",
-    "Ask Gemini",
-    "Assign a task",
-    "Describe a task",
-    "Message Gemini",
-    "附加",
-    "共享屏幕",
-    "使用麦克风",
-    "Speak to Window",
-    "对话",
-    "任务",
-    "Chat",
-    "Task",
-    "Folders",
-    "文件夹",
-    "拷贝",
-    "Copy",
-    "Copy response",
-    "提交",
-    "Submit",
-    "Send",
-    "停止回答",
-    "停止",
-    "Stop",
-    "Stop response",
-    "What’s next?",
-    "What's next?",
-    "接下来做什么？",
-    "Tag me in! What’s next?",
-    "Tag me in! What's next?",
-    "Gemini",
-})
-
-
-_GENERATING_STATUS_TEXTS = frozenset(
-    {
-        "generating your response",
-        "generating your response…",
-        "generating your response...",
-        "正在生成回答",
-        "正在生成回答…",
-        "正在生成回答...",
-    }
+from gemini_protocol import (  # noqa: E402, F401
+    CHROME_TEXTS,
+    MENU_ACTION_ITEMS,
+    NEW_CHAT_TITLES,
+    SENTINEL_PREFIXES,
+    SIDEBAR_STATIC_LABELS,
+    classify_title_hits,
+    ellipsis_stem,
+    is_chrome_text,
+    is_generating_status,
+    normalize_title_text,
+    normalize_window_title,
+    parse_model_label,
+    parse_sidebar_row_label,
+    preferred_ellipsis_stem,
+    strip_search_time_suffix,
+    title_starts_with,
+    titles_ellipsis_match,
+    titles_equal,
+    titles_match,
 )
-
-
-def is_generating_status(text: str) -> bool:
-    """True only when the node itself is the generation status banner.
-
-    Substring matching pinned any short historical node that merely mentions the phrase
-    (an audit reply does that) and kept busy=True until the timeout, even with the DONE
-    sentinel on screen. The stop button remains the primary busy signal; this exact-text
-    check only covers the banner itself.
-    """
-    return (text or "").strip().lower() in _GENERATING_STATUS_TEXTS
-
-
-def is_chrome_text(text: str, *, allow_greeting: bool = True) -> bool:
-    """True for UI chrome or the empty-chat greeting, which must never enter the transcript.
-
-    The greeting is matched by its full signature on purpose: filtering every line that
-    starts with "Hi " silently dropped legitimate reply paragraphs such as "Hi Alice,".
-    Callers pass allow_greeting=False once the conversation holds real content: a reply
-    that merely quotes the greeting (an audit report about this filter, for instance) is
-    content, and dropping it loses the DONE sentinel with it.
-    """
-    if not text or text in CHROME_TEXTS:
-        return True
-    if not allow_greeting or len(text) > 120 or "\n" in text:
-        return False
-    lowered = text.lower()
-    return (
-        text.endswith("，想聊点什么？")
-        or "what’s on your mind?" in lowered
-        or "what's on your mind?" in lowered
-    )
 
 CONFIRMATION_CARD_IDS = (
     "ActionCardRemyConfirmationCard",
@@ -133,200 +68,6 @@ DIAGNOSTIC_DONE_MARKERS = (
     "agentModeTask: succeeded",
     "agentModeTask: ended",
 )
-
-_BADGE_MAP = {
-    "进行中": "in_progress",
-    "In progress": "in_progress",
-    "需要注意": "needs_attention",
-    "Needs attention": "needs_attention",
-    "准备就绪": "ready",
-    "Ready": "ready",
-}
-_BADGE_ALT = "|".join(re.escape(k) for k in sorted(_BADGE_MAP, key=len, reverse=True))
-_QUOTED_BADGE_ZH_RE = re.compile(r"^“(.+)”，(" + _BADGE_ALT + r")$", re.DOTALL)
-_QUOTED_BADGE_EN_RE = re.compile(r'^"(.+)",\s*(' + _BADGE_ALT + r")$", re.DOTALL)
-_PLAIN_BADGE_RE = re.compile(r"^(.+?)[，,]\s*(" + _BADGE_ALT + r")$", re.DOTALL)
-
-
-def parse_model_label(raw: str) -> str | None:
-    """Extract the model name from the selector description, e.g. 'Neon，选择模型' -> 'Neon'."""
-    text = (raw or "").strip()
-    if not text:
-        return None
-    for sep in ("，", ",", ":", "："):
-        if sep in text:
-            text = text.split(sep, 1)[0].strip()
-            break
-    return text or None
-
-
-def normalize_window_title(raw: str) -> str:
-    """Strip Gemini desktop window prefix and whitespace."""
-    text = (raw or "").strip()
-    if text == "Gemini":
-        return ""
-    for prefix in ("Gemini - ", "Gemini — ", "Gemini – ", "Gemini: "):
-        if text.startswith(prefix):
-            return text[len(prefix):].strip()
-    return text
-
-
-def normalize_title_text(title: str) -> str:
-    """Collapse whitespace and strip the quotes Gemini wraps around multi-line auto titles."""
-    collapsed = re.sub(r"\s+", " ", title or "").strip()
-    return collapsed.strip("\"'`“”‘’「」『』").strip()
-
-
-def titles_equal(a: str, b: str) -> bool:
-    """Normalized title equality; an empty title never matches anything."""
-    na = normalize_title_text(a)
-    return bool(na) and na == normalize_title_text(b)
-
-
-def title_starts_with(title: str, prefix: str) -> bool:
-    """Normalized prefix test for sidebar labels Gemini truncated with an ellipsis."""
-    np = normalize_title_text(prefix)
-    return bool(np) and normalize_title_text(title).startswith(np)
-
-
-def ellipsis_stem(text: str) -> str:
-    """Normalized title without its trailing ellipsis ("" when not truncated)."""
-    normalized = normalize_title_text(text)
-    if not normalized.endswith(("…", "...")):
-        return ""
-    return normalized.rstrip("….").strip()
-
-
-def titles_ellipsis_match(a: str, b: str) -> bool:
-    """True when either title is the other's ellipsized prefix, in either direction."""
-    na, nb = normalize_title_text(a), normalize_title_text(b)
-    for src, other in ((na, nb), (nb, na)):
-        stem = ellipsis_stem(src)
-        if len(stem) >= 10 and other.startswith(stem):
-            return True
-    return False
-
-
-def titles_match(expected: str, actual: str) -> bool:
-    """Accept an exact, normalized, whitespace-collapsed multi-line, or ellipsized title.
-
-    Gemini rewrites auto titles several times and wraps multi-line ones in curly quotes;
-    every entry point compares titles by this one rule.
-    """
-    if not actual:
-        return False
-    if actual == expected:
-        return True
-    norm_expected = normalize_title_text(expected)
-    norm_actual = normalize_title_text(actual)
-    if norm_actual and norm_actual == norm_expected:
-        return True
-    if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
-        if re.sub(r"\s+", "", norm_actual) == re.sub(r"\s+", "", norm_expected) and norm_actual:
-            return True
-    return titles_ellipsis_match(actual, expected)
-
-
-def classify_title_hits(
-    items: list[tuple[Any, str]], target: str
-) -> tuple[list[tuple[Any, str]], list[tuple[Any, str]], bool]:
-    """Split (element, title) rows into exact and ellipsized hits, and flag ambiguity.
-
-    Exact rows are never also counted as ellipsis hits. For a truncated target every
-    matching row (exact or prefix) is a candidate, so two of them are ambiguous; for a
-    full target a unique exact row wins and deeper prefix rows are different chats.
-    """
-    exact: list[tuple[Any, str]] = []
-    ellipsis: list[tuple[Any, str]] = []
-    for el, title in items:
-        if titles_equal(title, target):
-            exact.append((el, title))
-        elif titles_ellipsis_match(title, target):
-            ellipsis.append((el, title))
-    if target.endswith(("…", "...")):
-        ambiguous = len({el for el, _ in exact} | {el for el, _ in ellipsis}) > 1
-    else:
-        ambiguous = len(exact) > 1 or (not exact and len(ellipsis) > 1)
-    return exact, ellipsis, ambiguous
-
-
-# Search result labels append a relative time after the title ("…、40秒钟", "…、昨天").
-# Only strip shapes that really look like a time, so a title containing "、" survives.
-_SEARCH_TIME_SUFFIX_RE = re.compile(
-    r"[、,，]\s*(?:"
-    r"刚刚|今天|昨天|前天|上周|上个月|"
-    r"Today|Yesterday|Last week|"
-    r"\d+\s*(?:秒|秒钟|分钟|小时|天|周|个月|年)(?:前|钟)?|"
-    r"\d+\s*(?:m|min|h|hr|d|w|mo|y)|"
-    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}|"
-    r"\d{4}年\d{1,2}月\d{1,2}日|"
-    r"\d{1,2}月\d{1,2}日"
-    r")\s*$"
-)
-
-
-# Items in the Chats menu that are actions, not conversations.
-MENU_ACTION_ITEMS = frozenset(
-    {
-        "近期对话",
-        "查看所有对话",
-        "搜索",
-        "新对话",
-        "recent chats",
-        "view all chats",
-        "search",
-        "new chat",
-    }
-)
-
-
-def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
-    """Parse Gemini sidebar row accessibility label (zh_CN + en) into structured fields."""
-    text = (raw or "").strip()
-    pinned = False
-    badge = None
-
-    for suffix in ("，已固定", ", Pinned"):
-        if text.endswith(suffix):
-            pinned = True
-            text = text[: -len(suffix)].rstrip()
-            break
-
-    m = _QUOTED_BADGE_ZH_RE.match(text)
-    if m:
-        title = m.group(1).strip()
-        badge = _BADGE_MAP[m.group(2)]
-    else:
-        m = _QUOTED_BADGE_EN_RE.match(text)
-        if m:
-            title = m.group(1).strip()
-            badge = _BADGE_MAP[m.group(2)]
-        else:
-            m = _PLAIN_BADGE_RE.match(text)
-            if m:
-                title = m.group(1).strip()
-                badge = _BADGE_MAP[m.group(2)]
-            else:
-                title = text
-
-    if not pinned:
-        for suffix in ("，已固定", ", Pinned"):
-            if title.endswith(suffix):
-                pinned = True
-                title = title[: -len(suffix)].rstrip()
-                break
-
-    for suffix in (", On this Mac", "，在此 Mac 上"):
-        if title.endswith(suffix):
-            title = title[: -len(suffix)].rstrip()
-            break
-
-    return {
-        "raw": raw,
-        "title": title,
-        "pinned": pinned,
-        "badge": badge,
-    }
 
 
 
@@ -1189,18 +930,22 @@ class MacOSAXBridge:
                     self.cf.CFRelease(btn)
             self.cf.CFRelease(rows_ref)
 
+    def _find_chats_menu(self, mb: int) -> int | None:
+        return self._find_element(
+            mb,
+            lambda el, r: r == "AXMenuBarItem"
+            and self._get_str(el, "AXTitle").strip().lower() in ("对话", "chats", "conversations"),
+            skip_outline=False,
+            max_depth=3,
+        )
+
     def _list_menubar_conversations(self, app_el: int) -> list[str]:
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
             return []
         names: list[str] = []
         try:
-            chat_menu = self._find_element(
-                mb,
-                lambda el, r: r == "AXMenuBarItem" and self._get_str(el, "AXTitle").strip().lower() in ("对话", "chats", "conversations"),
-                skip_outline=False,
-                max_depth=3,
-            )
+            chat_menu = self._find_chats_menu(mb)
             if chat_menu is None:
                 return []
             try:
@@ -1270,23 +1015,11 @@ class MacOSAXBridge:
             self.cf.CFRelease(app_el)
 
     def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:
-        def _stem_for(title: str) -> str:
-            for cand in (title, target_title):
-                s = ellipsis_stem(cand)
-                if len(s) >= 10:
-                    return s
-            return ""
-
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
             return ""
         try:
-            chat_menu = self._find_element(
-                mb,
-                lambda el, r: r == "AXMenuBarItem" and self._get_str(el, "AXTitle").strip().lower() in ("对话", "chats", "conversations"),
-                skip_outline=False,
-                max_depth=3,
-            )
+            chat_menu = self._find_chats_menu(mb)
             if chat_menu is None:
                 return ""
             try:
@@ -1306,18 +1039,13 @@ class MacOSAXBridge:
                 try:
                     self._walk(chat_menu, _collect, skip_outline=False, max_depth=4)
                     exact, ellipsis, ambiguous = classify_title_hits(items, target_title)
-                    chosen: int | None = None
-                    expected_prefix = ""
                     if ambiguous:
                         return "ambiguous"
-                    if exact:
-                        chosen = exact[0][0]
-                        expected_prefix = _stem_for(exact[0][1])
-                    elif len(ellipsis) == 1:
-                        chosen = ellipsis[0][0]
-                        expected_prefix = _stem_for(ellipsis[0][1])
-                    if chosen is None:
+                    chosen_hit = exact[0] if exact else (ellipsis[0] if len(ellipsis) == 1 else None)
+                    if chosen_hit is None:
                         return ""
+                    chosen, chosen_title = chosen_hit
+                    expected_prefix = preferred_ellipsis_stem(chosen_title, target_title)
                     # AXMenuItem presses can report a non-zero code while still switching;
                     # only an observed title change counts. Truncated labels are ambiguous
                     # unless exactly one menu item matches, same as the sidebar.
@@ -1367,20 +1095,83 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(wins_ref)
 
+    def _find_search_field(self, app_el: int, *, max_nodes: int | None = None) -> int | None:
+        # Never fall back to an arbitrary text field: when the overlay is not open,
+        # the main window can contain an inline rename editor or a card input, and
+        # writing the query there corrupts unrelated UI state.
+        return self._find_in_windows(
+            app_el,
+            lambda el, r: r in ("AXTextField", "AXSearchField")
+            and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
+            max_nodes=max_nodes,
+        )
+
+    def _search_overlay_root(self, field: int) -> int | None:
+        node = field
+        chain: list[int] = []
+        try:
+            for _ in range(6):
+                parent = self._copy_attr(node, "AXParent")
+                if not parent:
+                    return None
+                if self._get_str(parent, "AXIdentifier") == "gemini_search_view":
+                    return parent
+                chain.append(parent)
+                node = parent
+            return None
+        finally:
+            for el in chain:
+                self.cf.CFRelease(el)
+
+    def _close_search_overlay(self, app_el: int, win_el: int, field: int) -> bool:
+        """Dismiss the search overlay and verify it is gone; never leave the user in it."""
+        def _present() -> bool:
+            field_el = self._find_search_field(app_el, max_nodes=600)
+            if field_el is None:
+                return False
+            self.cf.CFRelease(field_el)
+            return True
+
+        for _ in range(3):
+            if not _present():
+                return True
+            close_btn = self._find_in_windows(
+                app_el,
+                lambda el, r: r == "AXButton"
+                and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
+                max_nodes=600,
+            )
+            if close_btn is not None:
+                try:
+                    self.perform_action(close_btn, "AXPress")
+                finally:
+                    self.cf.CFRelease(close_btn)
+            else:
+                btn = self._find_element(
+                    win_el,
+                    lambda el, r: r == "AXButton"
+                    and self._get_str(el, "AXIdentifier") == "sidebar_header_search",
+                    skip_outline=False,
+                    max_depth=10,
+                    max_nodes=900,
+                )
+                if btn is not None:
+                    try:
+                        self.perform_action(btn, "AXPress")
+                    finally:
+                        self.cf.CFRelease(btn)
+                else:
+                    try:
+                        self.perform_action(field, "AXCancel")
+                    except Exception:
+                        pass
+            time.sleep(0.25)
+        return not _present()
+
     def _search_and_open_conversation(self, app_el: int, pid: int, win_el: int, target_title: str) -> str:
         """Return "search" when the overlay switched chats, "ambiguous" when the visible
         results cannot identify one chat, and "" when the route did not apply."""
-        def _find_search_field() -> int | None:
-            # Never fall back to an arbitrary text field: when the overlay is not open,
-            # the main window can contain an inline rename editor or a card input, and
-            # writing the query there corrupts unrelated UI state.
-            return self._find_in_windows(
-                app_el,
-                lambda el, r: r in ("AXTextField", "AXSearchField")
-                and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
-            )
-
-        field = _find_search_field()
+        field = self._find_search_field(app_el)
         if field is None:
             search_btn = self._find_element(
                 win_el,
@@ -1399,7 +1190,7 @@ class MacOSAXBridge:
 
             deadline = time.monotonic() + 1.2
             while time.monotonic() < deadline:
-                field = _find_search_field()
+                field = self._find_search_field(app_el)
                 if field is not None:
                     break
                 time.sleep(0.05)
@@ -1409,71 +1200,13 @@ class MacOSAXBridge:
                 print("[search] no field", file=sys.stderr)
             return ""
 
-        def _search_ui_present() -> bool:
-            field_el = self._find_in_windows(
-                app_el,
-                lambda el, r: r in ("AXTextField", "AXSearchField")
-                and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
-                max_nodes=600,
-            )
-            if field_el is None:
-                return False
-            self.cf.CFRelease(field_el)
-            return True
-
-        def _press_search_close_button() -> bool:
-            btn = self._find_in_windows(
-                app_el,
-                lambda el, r: r == "AXButton"
-                and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
-                max_nodes=600,
-            )
-            if btn is None:
-                return False
-            try:
-                self.perform_action(btn, "AXPress")
-            finally:
-                self.cf.CFRelease(btn)
-            return True
-
-        def _close_search() -> bool:
-            """Dismiss the search overlay and verify it is gone; never leave the user in it."""
-            for _ in range(3):
-                if not _search_ui_present():
-                    return True
-                if not _press_search_close_button():
-                    btn = self._find_element(
-                        win_el,
-                        lambda el, r: r == "AXButton"
-                        and self._get_str(el, "AXIdentifier") == "sidebar_header_search",
-                        skip_outline=False,
-                        max_depth=10,
-                        max_nodes=900,
-                    )
-                    if btn is not None:
-                        try:
-                            self.perform_action(btn, "AXPress")
-                        finally:
-                            self.cf.CFRelease(btn)
-                    else:
-                        try:
-                            self.perform_action(field, "AXCancel")
-                        except Exception:
-                            pass
-                time.sleep(0.25)
-            return not _search_ui_present()
-
         try:
             # Never write AXFocused: it changes the window's key state and causes visible
             # flicker (see write_prompt_and_submit). Setting AXValue alone is enough.
             # A sidebar-truncated label is a rendering of a longer title. Typing the literal
             # ellipsis would filter the overlay down to nothing (or to titles that really
             # contain it); search by the visible stem instead.
-            search_query = target_title
-            if target_title.endswith(("…", "...")):
-                stem_query = target_title.rstrip("….").strip()
-                if len(stem_query) >= 10:
-                    search_query = stem_query
+            search_query = preferred_ellipsis_stem(target_title) or target_title
             cf_q = self._cfstr(search_query)
             try:
                 set_rc = int(self.ax.AXUIElementSetAttributeValue(field, self._attr("AXValue"), cf_q))
@@ -1481,23 +1214,6 @@ class MacOSAXBridge:
                 self.cf.CFRelease(cf_q)
             if set_rc != 0 or not self._get_str(field, "AXValue").strip():
                 return ""
-
-            def _search_overlay_root() -> int | None:
-                node = field
-                chain: list[int] = []
-                try:
-                    for _ in range(6):
-                        parent = self._copy_attr(node, "AXParent")
-                        if not parent:
-                            return None
-                        if self._get_str(parent, "AXIdentifier") == "gemini_search_view":
-                            return parent
-                        chain.append(parent)
-                        node = parent
-                    return None
-                finally:
-                    for el in chain:
-                        self.cf.CFRelease(el)
 
             match_deadline = time.monotonic() + 1.8
             while time.monotonic() < match_deadline:
@@ -1529,7 +1245,7 @@ class MacOSAXBridge:
                     # Builds without identifiable result rows: walk only the overlay and
                     # accept a unique clickable match, never transcript text or the first
                     # of several same-named results.
-                    overlay = _search_overlay_root()
+                    overlay = self._search_overlay_root(field)
                     if overlay is not None:
                         try:
                             hit, ambiguous = self._unique_search_row(
@@ -1541,9 +1257,7 @@ class MacOSAXBridge:
                             return "ambiguous"
                 if hit is not None:
                     try:
-                        expected = ellipsis_stem(target_title)
-                        if len(expected) < 10:
-                            expected = ""
+                        expected = preferred_ellipsis_stem(target_title)
                         pressed = self._press_and_confirm_title(
                             pid, hit, target_title, expected_prefix=expected, timeout_s=0.8
                         )
@@ -1557,7 +1271,7 @@ class MacOSAXBridge:
 
             return ""
         finally:
-            if not _close_search():
+            if not self._close_search_overlay(app_el, win_el, field):
                 print("gemini-desktop: warning: search popup left open", file=sys.stderr)
             self.cf.CFRelease(field)
 
@@ -1591,7 +1305,7 @@ class MacOSAXBridge:
             ).strip()
             if not raw:
                 return False
-            desc = _SEARCH_TIME_SUFFIX_RE.sub("", parse_sidebar_row_label(raw)["title"]).strip()
+            desc = strip_search_time_suffix(raw)
             if not desc:
                 return False
             if titles_equal(desc, target_title):
@@ -1731,27 +1445,6 @@ class MacOSAXBridge:
         ellipsis_unpressed when a unique row did not switch, or a match_* probe result
         when press=False.
         """
-        def _press_and_verify(btn: int, expected_prefix: str) -> bool:
-            # SwiftUI row buttons report -25205 (action unsupported) even though the press
-            # does switch the conversation. Do not read AXTitle from a retained window
-            # handle: after a switch Gemini replaces the window element and the old handle
-            # keeps reporting the previous title forever (verified live).
-            return self._press_and_confirm_title(
-                pid,
-                btn,
-                target,
-                expected_prefix=expected_prefix,
-            )
-
-        def _stem(row_title: str) -> str:
-            # Either side can be ellipsized: Gemini truncates long sidebar rows, and
-            # callers may paste that truncated label straight back from `chats`.
-            for cand in (row_title, target):
-                stem = ellipsis_stem(cand)
-                if len(stem) >= 10:
-                    return stem
-            return ""
-
         # Several rows carrying the same label are different chats Gemini rendered
         # identically; pressing the first would silently address the wrong one.
         exact_hits, ellipsis_hits, ambiguous = classify_title_hits(
@@ -1766,16 +1459,21 @@ class MacOSAXBridge:
         if not press:
             return "match_exact" if exact_hits else "match_ellipsis"
 
+        # SwiftUI row buttons report -25205 (action unsupported) even though the press
+        # does switch the conversation. Do not read AXTitle from a retained window
+        # handle: after a switch Gemini replaces the window element and the old handle
+        # keeps reporting the previous title forever (verified live).
         if len(exact_hits) == 1:
-            stem = _stem(exact_hits[0][1])
-            if _press_and_verify(exact_hits[0][0], stem):
+            stem = preferred_ellipsis_stem(exact_hits[0][1], target)
+            if self._press_and_confirm_title(pid, exact_hits[0][0], target, expected_prefix=stem):
                 return "sidebar_ellipsis" if stem else "sidebar"
             # A unique row matched but the press did not switch. Any further matching
             # row would make the target ambiguous, so the caller must know one was seen.
             return "exact_unpressed"
 
         if len(ellipsis_hits) == 1:
-            if _press_and_verify(ellipsis_hits[0][0], _stem(ellipsis_hits[0][1])):
+            stem = preferred_ellipsis_stem(ellipsis_hits[0][1], target)
+            if self._press_and_confirm_title(pid, ellipsis_hits[0][0], target, expected_prefix=stem):
                 return "sidebar_ellipsis"
             return "ellipsis_unpressed"
         return ""
@@ -2469,6 +2167,201 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
+    def _find_rename_target_button(self, pid: int, outline: int, current_title: str) -> tuple[int | None, str]:
+        """Locate the single unambiguous sidebar button for rename; caller releases it."""
+        def _scan(max_items: int | None, wanted: str) -> int | None:
+            btns = self._iter_sidebar_buttons(outline, max_items=max_items)
+            try:
+                exact, ellipsis, ambiguous = classify_title_hits(
+                    [(btn, parsed["title"]) for btn, parsed in btns], wanted
+                )
+                # A rename must never guess: one exact row, or exactly one
+                # truncated match when no exact row exists.
+                if ambiguous:
+                    return None
+                chosen = exact[0][0] if len(exact) == 1 else None
+                if chosen is None and not exact and len(ellipsis) == 1:
+                    chosen = ellipsis[0][0]
+                if chosen is not None:
+                    self.cf.CFRetain(chosen)
+                return chosen
+            finally:
+                for btn, _ in btns:
+                    self.cf.CFRelease(btn)
+
+        # Renaming almost always targets a recent chat; only fall back to the full
+        # 700+ row walk when the top of the sidebar does not contain it. When the
+        # fast window does contain one, still confirm against the full list: a
+        # duplicate beyond row 20 must make the rename ambiguous, not guessed.
+        wanted = current_title
+        for _attempt in range(3):
+            wanted = self.get_window_title(pid) or current_title
+            target_btn = _scan(20, wanted)
+            if target_btn is not None:
+                confirmed = _scan(None, wanted)
+                same = confirmed is not None and self.cf.CFEqual(confirmed, target_btn)
+                if confirmed is not None:
+                    self.cf.CFRelease(confirmed)
+                if not same:
+                    self.cf.CFRelease(target_btn)
+                    target_btn = None
+            else:
+                target_btn = _scan(None, wanted)
+            if target_btn is not None:
+                return target_btn, wanted
+            time.sleep(0.5)
+        return None, wanted
+
+    def _open_rename_menu_and_press(self, win: int, target_btn: int) -> bool:
+        def _open_ctx() -> None:
+            try:
+                self.perform_action(target_btn, "AXShowMenu")
+            except Exception:
+                pass
+            finally:
+                self.cf.CFRelease(target_btn)
+
+        self.cf.CFRetain(target_btn)
+        threading.Thread(target=_open_ctx, daemon=True).start()
+        rename_item = None
+        menu_el = None
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            menu_el = self._find_element(
+                target_btn,
+                lambda _el, r: r == "AXMenu",
+                skip_outline=False,
+                max_depth=4,
+            )
+            if menu_el is None:
+                menu_el = self._find_element(win, lambda _el, r: r == "AXMenu", skip_outline=False, max_depth=10)
+            if menu_el is not None:
+                rename_item = self._find_element(
+                    menu_el,
+                    lambda el, r: r == "AXMenuItem"
+                    and self._get_str(el, "AXTitle").strip().lower() in ("重命名", "rename", "重命名…", "rename…"),
+                    skip_outline=False,
+                    max_depth=4,
+                )
+                if rename_item is not None:
+                    break
+                # No rename item in this menu: close it instead of leaving a context
+                # menu on screen while the next poll retries.
+                try:
+                    self.perform_action(menu_el, "AXCancel")
+                except Exception:
+                    pass
+                self.cf.CFRelease(menu_el)
+                menu_el = None
+            time.sleep(0.05)
+
+        if os.environ.get("GD_RENAME_DEBUG"):
+            print(f"[rename] menu={menu_el} item={rename_item}", file=sys.stderr)
+        if rename_item is None:
+            if menu_el is not None:
+                try:
+                    self.perform_action(menu_el, "AXCancel")
+                except Exception:
+                    pass
+                self.cf.CFRelease(menu_el)
+            return False
+        try:
+            # The rename dialog poll below is the judge, not the AX return code.
+            self.perform_action(rename_item, "AXPress")
+            return True
+        finally:
+            self.cf.CFRelease(rename_item)
+            if menu_el is not None:
+                self.cf.CFRelease(menu_el)
+
+    def _submit_rename_dialog(self, app_el: int, win: int, new_title: str) -> bool:
+        dlg_deadline = time.monotonic() + 1.5
+        while time.monotonic() < dlg_deadline:
+            containers: list[int] = []
+            sheets = self._copy_attr(win, "AXSheets")
+            if sheets and self.cf.CFGetTypeID(sheets) == self.cf.CFArrayGetTypeID():
+                for i in range(int(self.cf.CFArrayGetCount(sheets))):
+                    s = int(self.cf.CFArrayGetValueAtIndex(sheets, i))
+                    self.cf.CFRetain(s)
+                    containers.append(s)
+            if sheets:
+                self.cf.CFRelease(sheets)
+            wins_ref = self._copy_attr(app_el, "AXWindows")
+            if wins_ref and self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
+                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                    if w != win and self._get_str(w, "AXTitle").strip() in ("重命名此对话", "重命名此任务", "Rename this chat", "Rename this task"):
+                        self.cf.CFRetain(w)
+                        containers.append(w)
+            if wins_ref:
+                self.cf.CFRelease(wins_ref)
+            if not containers:
+                containers.append(win)
+                self.cf.CFRetain(win)
+            try:
+                for c in containers:
+                    tf = self._find_element(
+                        c,
+                        lambda el, r: r == "AXTextField"
+                        and self._get_str(el, "AXIdentifier") not in ("settings_search_field", "gemini_search_text_field"),
+                        skip_outline=False,
+                        max_depth=14,
+                    )
+                    if tf is None:
+                        continue
+                    if os.environ.get("GD_RENAME_DEBUG"):
+                        print(
+                            f"[rename] field={tf} container={c} "
+                            f"role={self._get_str(tf, 'AXRole')!r} "
+                            f"ident={self._get_str(tf, 'AXIdentifier')!r} "
+                            f"title={self._get_str(tf, 'AXTitle')!r} "
+                            f"desc={self._get_str(tf, 'AXDescription')!r}",
+                            file=sys.stderr,
+                        )
+                    try:
+                        self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXFocused"), self._k_true)
+                        cf_t = self._cfstr(new_title)
+                        try:
+                            self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXValue"), cf_t)
+                        finally:
+                            self.cf.CFRelease(cf_t)
+                    finally:
+                        self.cf.CFRelease(tf)
+                    ok_btn = self._find_element(
+                        c,
+                        lambda el, r: (
+                            r == "AXButton"
+                            and (
+                                self._get_str(el, "AXIdentifier").strip() == "action-button-1"
+                                or self._get_str(el, "AXTitle").strip() in ("确认", "确定", "保存", "Confirm", "OK", "Save")
+                                or self._get_str(el, "AXDescription").strip() in ("确认", "确定", "保存", "Confirm", "OK", "Save")
+                            )
+                        ),
+                        skip_outline=False,
+                        max_depth=14,
+                    )
+                    if os.environ.get("GD_RENAME_DEBUG"):
+                        print(
+                            f"[rename] ok_btn={ok_btn} "
+                            f"role={self._get_str(ok_btn, 'AXRole')!r} "
+                            f"ident={self._get_str(ok_btn, 'AXIdentifier')!r} "
+                            f"title={self._get_str(ok_btn, 'AXTitle')!r} "
+                            f"desc={self._get_str(ok_btn, 'AXDescription')!r}",
+                            file=sys.stderr,
+                        )
+                    if ok_btn is not None:
+                        try:
+                            self.perform_action(ok_btn, "AXPress")
+                            return True
+                        finally:
+                            self.cf.CFRelease(ok_btn)
+                    break
+            finally:
+                for c in containers:
+                    self.cf.CFRelease(c)
+            time.sleep(0.08)
+        return False
+
     def rename_conversation(self, pid: int, current_title: str, new_title: str) -> tuple[bool, str]:
         """Attempt to rename a Gemini conversation via sidebar context menu."""
         if current_title == new_title:
@@ -2482,207 +2375,20 @@ class MacOSAXBridge:
                 outline = self._ensure_sidebar_open(pid, win)
                 if outline is None:
                     return False, current_title
-                target_btn = None
                 try:
-                    def _scan(max_items: int | None, wanted: str) -> int | None:
-                        btns = self._iter_sidebar_buttons(outline, max_items=max_items)
-                        try:
-                            exact, ellipsis, ambiguous = classify_title_hits(
-                                [(btn, parsed["title"]) for btn, parsed in btns], wanted
-                            )
-                            # A rename must never guess: one exact row, or exactly one
-                            # truncated match when no exact row exists.
-                            if ambiguous:
-                                return None
-                            chosen = exact[0][0] if len(exact) == 1 else None
-                            if chosen is None and not exact and len(ellipsis) == 1:
-                                chosen = ellipsis[0][0]
-                            if chosen is not None:
-                                self.cf.CFRetain(chosen)
-                            return chosen
-                        finally:
-                            for btn, _ in btns:
-                                self.cf.CFRelease(btn)
-
-                    # Renaming almost always targets a recent chat; only fall back to the full
-                    # 700+ row walk when the top of the sidebar does not contain it. When the
-                    # fast window does contain one, still confirm against the full list: a
-                    # duplicate beyond row 20 must make the rename ambiguous, not guessed.
-                    target_btn = None
-                    wanted = current_title
-                    for _attempt in range(3):
-                        wanted = self.get_window_title(pid) or current_title
-                        target_btn = _scan(20, wanted)
-                        if target_btn is not None:
-                            confirmed = _scan(None, wanted)
-                            same = confirmed is not None and self.cf.CFEqual(confirmed, target_btn)
-                            if confirmed is not None:
-                                self.cf.CFRelease(confirmed)
-                            if not same:
-                                self.cf.CFRelease(target_btn)
-                                target_btn = None
-                        else:
-                            target_btn = _scan(None, wanted)
-                        if target_btn is not None:
-                            break
-                        time.sleep(0.5)
+                    target_btn, wanted = self._find_rename_target_button(pid, outline, current_title)
                 finally:
                     self.cf.CFRelease(outline)
-
                 if os.environ.get("GD_RENAME_DEBUG"):
                     print(f"[rename] wanted={wanted!r} btn={target_btn}", file=sys.stderr)
                 if target_btn is None:
                     return False, current_title
-
-                def _open_ctx() -> None:
-                    try:
-                        self.perform_action(target_btn, "AXShowMenu")
-                    except Exception:
-                        pass
-                    finally:
-                        self.cf.CFRelease(target_btn)
-
-                self.cf.CFRetain(target_btn)
                 try:
-                    threading.Thread(target=_open_ctx, daemon=True).start()
-                    rename_item = None
-                    menu_el = None
-                    deadline = time.monotonic() + 1.5
-                    while time.monotonic() < deadline:
-                        menu_el = self._find_element(
-                            target_btn,
-                            lambda _el, r: r == "AXMenu",
-                            skip_outline=False,
-                            max_depth=4,
-                        )
-                        if menu_el is None:
-                            menu_el = self._find_element(win, lambda _el, r: r == "AXMenu", skip_outline=False, max_depth=10)
-                        if menu_el is not None:
-                            rename_item = self._find_element(
-                                menu_el,
-                                lambda el, r: r == "AXMenuItem" and self._get_str(el, "AXTitle").strip().lower() in ("重命名", "rename", "重命名…", "rename…"),
-                                skip_outline=False,
-                                max_depth=4,
-                            )
-                            if rename_item is not None:
-                                break
-                            self.cf.CFRelease(menu_el)
-                            menu_el = None
-                        time.sleep(0.05)
-
-                    if os.environ.get("GD_RENAME_DEBUG"):
-                        print(f"[rename] menu={menu_el} item={rename_item}", file=sys.stderr)
-                    if rename_item is None:
-                        if menu_el is not None:
-                            try:
-                                self.perform_action(menu_el, "AXCancel")
-                            except Exception:
-                                pass
-                            self.cf.CFRelease(menu_el)
+                    if not self._open_rename_menu_and_press(win, target_btn):
                         return False, current_title
-
-                    try:
-                        # The rename dialog poll below is the judge, not the AX return code.
-                        self.perform_action(rename_item, "AXPress")
-                    finally:
-                        self.cf.CFRelease(rename_item)
-                        if menu_el is not None:
-                            self.cf.CFRelease(menu_el)
                 finally:
                     self.cf.CFRelease(target_btn)
-
-                # Wait for rename sheet/dialog and submit new title
-                dlg_deadline = time.monotonic() + 1.5
-                renamed = False
-                while time.monotonic() < dlg_deadline:
-                    # Check AXSheets on win or any AXDialog window
-                    containers: list[int] = []
-                    sheets = self._copy_attr(win, "AXSheets")
-                    if sheets and self.cf.CFGetTypeID(sheets) == self.cf.CFArrayGetTypeID():
-                        for i in range(int(self.cf.CFArrayGetCount(sheets))):
-                            s = int(self.cf.CFArrayGetValueAtIndex(sheets, i))
-                            self.cf.CFRetain(s)
-                            containers.append(s)
-                    if sheets:
-                        self.cf.CFRelease(sheets)
-                    wins_ref = self._copy_attr(app_el, "AXWindows")
-                    if wins_ref and self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
-                        for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                            w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                            if w != win and self._get_str(w, "AXTitle").strip() in ("重命名此对话", "重命名此任务", "Rename this chat", "Rename this task"):
-                                self.cf.CFRetain(w)
-                                containers.append(w)
-                    if wins_ref:
-                        self.cf.CFRelease(wins_ref)
-
-                    # Also check if inline textfield appeared inside sidebar
-                    if not containers:
-                        containers.append(win)
-                        self.cf.CFRetain(win)
-
-                    try:
-                        for c in containers:
-                            tf = self._find_element(
-                                c,
-                                lambda el, r: r == "AXTextField" and self._get_str(el, "AXIdentifier") not in ("settings_search_field", "gemini_search_text_field"),
-                                skip_outline=False,
-                                max_depth=14,
-                            )
-                            if tf is not None:
-                                if os.environ.get("GD_RENAME_DEBUG"):
-                                    print(
-                                        f"[rename] field={tf} container={c} "
-                                        f"role={self._get_str(tf, 'AXRole')!r} "
-                                        f"ident={self._get_str(tf, 'AXIdentifier')!r} "
-                                        f"title={self._get_str(tf, 'AXTitle')!r} "
-                                        f"desc={self._get_str(tf, 'AXDescription')!r}",
-                                        file=sys.stderr,
-                                    )
-                                try:
-                                    self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXFocused"), self._k_true)
-                                    cf_t = self._cfstr(new_title)
-                                    try:
-                                        self.ax.AXUIElementSetAttributeValue(tf, self._attr("AXValue"), cf_t)
-                                    finally:
-                                        self.cf.CFRelease(cf_t)
-                                finally:
-                                    self.cf.CFRelease(tf)
-                                ok_btn = self._find_element(
-                                    c,
-                                    lambda el, r: (
-                                        r == "AXButton"
-                                        and (
-                                            self._get_str(el, "AXIdentifier").strip() == "action-button-1"
-                                            or self._get_str(el, "AXTitle").strip() in ("确认", "确定", "保存", "Confirm", "OK", "Save")
-                                            or self._get_str(el, "AXDescription").strip() in ("确认", "确定", "保存", "Confirm", "OK", "Save")
-                                        )
-                                    ),
-                                    skip_outline=False,
-                                    max_depth=14,
-                                )
-                                if os.environ.get("GD_RENAME_DEBUG"):
-                                    print(
-                                        f"[rename] ok_btn={ok_btn} "
-                                        f"role={self._get_str(ok_btn, 'AXRole')!r} "
-                                        f"ident={self._get_str(ok_btn, 'AXIdentifier')!r} "
-                                        f"title={self._get_str(ok_btn, 'AXTitle')!r} "
-                                        f"desc={self._get_str(ok_btn, 'AXDescription')!r}",
-                                        file=sys.stderr,
-                                    )
-                                if ok_btn is not None:
-                                    try:
-                                        self.perform_action(ok_btn, "AXPress")
-                                        renamed = True
-                                    finally:
-                                        self.cf.CFRelease(ok_btn)
-                                break
-                    finally:
-                        for c in containers:
-                            self.cf.CFRelease(c)
-                    if renamed:
-                        break
-                    time.sleep(0.08)
-
+                renamed = self._submit_rename_dialog(app_el, win, new_title)
                 if os.environ.get("GD_RENAME_DEBUG"):
                     print(f"[rename] renamed={renamed}", file=sys.stderr)
                 if renamed:
@@ -3049,8 +2755,6 @@ class DiagnosticLogWatcher:
         self.current_log: Path | None = None
         self.offset: int = 0
         self.tail_buf: str = ""
-        self.saw_start: bool = False
-        self.saw_recent_activity: bool = False
 
     def _newest_log(self) -> Path | None:
         if not self.log_dir.is_dir():
@@ -3081,7 +2785,7 @@ class DiagnosticLogWatcher:
 
     def read_updates(self) -> bool:
         if not self.log_dir.is_dir():
-            return False, False
+            return False
         newest = self._newest_log()
         chunks: list[str] = []
         if self.current_log is not None and newest is not None and newest != self.current_log:

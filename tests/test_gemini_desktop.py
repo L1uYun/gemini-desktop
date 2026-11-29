@@ -184,7 +184,7 @@ class FakeAXDriver:
 
 
 class _StateTestCase(unittest.TestCase):
-    """Temporary state dir + client factory shared by the regression suites."""
+    """Temporary state dir + client/record factories shared by the regression suites."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -193,6 +193,26 @@ class _StateTestCase(unittest.TestCase):
 
     def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
         return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def _record(self, tid: str, chat: str = "Reviewer", **extra) -> dict:
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": chat,
+            "requestedChat": chat,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "completedAt": None,
+            "channel": None,
+            "reply": None,
+        }
+        rec.update(extra)
+        return rec
 
 
 class TestPromptAndExtraction(unittest.TestCase):
@@ -862,24 +882,8 @@ class TestTitleAddressing(unittest.TestCase):
 class TestAuditRegressions(_StateTestCase):
     """Guards for the blockers found by the independent audit (B2/B4/B5/B6/B7)."""
 
-    def _record(self, tid: str) -> dict:
-        return {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": "Reviewer",
-            "requestedChat": "Reviewer",
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": True,
-            "sentMessage": "hi",
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "completedAt": None,
-            "channel": None,
-            "reply": None,
-        }
+    def _record(self, tid: str, chat: str = "Reviewer", **extra) -> dict:
+        return super()._record(tid, chat, rawMode=True, sentMessage="hi", **extra)
 
     def test_chrome_filter_keeps_legitimate_english_greetings(self) -> None:
         ax = gd.gemini_ax
@@ -1993,21 +1997,6 @@ class _RenameFallbackDriver(FakeAXDriver):
 
 
 class TestR7Regressions(_StateTestCase):
-    def _record(self, tid: str, chat: str) -> dict:
-        return {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": chat,
-            "requestedChat": chat,
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
 
     def test_ellipsized_rows_are_only_pressed_when_unique_and_never_before_exact(self) -> None:
         full = "Very long conversation title that continues"
@@ -2094,7 +2083,6 @@ class TestR7Regressions(_StateTestCase):
         self.assertEqual(path.read_bytes(), b"hello world")
 
     def test_degraded_rename_still_saves_the_alias(self) -> None:
-        ret = gd.GeminiDesktopClient
         with tempfile.TemporaryDirectory() as tmp:
             drv = _RenameFallbackDriver()
             client = gd.GeminiDesktopClient(state_dir=Path(tmp) / "state", ax_driver=drv)
@@ -2174,21 +2162,6 @@ class _ChipStub(gd.gemini_ax.MacOSAXBridge):
 
 
 class TestR8Regressions(_StateTestCase):
-    def _record(self, tid: str, chat: str = "Reviewer") -> dict:
-        return {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": chat,
-            "requestedChat": chat,
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
 
     def test_chats_menu_does_not_guess_between_shared_prefix_items(self) -> None:
         bridge = _MenuStub(
@@ -2411,21 +2384,6 @@ class TestR12Regressions(_StateTestCase):
     must not cross chats, outbox receipts survive a failed completion write, and a unique
     exact row wins over longer chats that truncate to the same prefix."""
 
-    def _record(self, tid: str, chat: str) -> dict:
-        return {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": chat,
-            "requestedChat": chat,
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
 
     def test_prefix_only_dedupe_falls_back_to_create(self) -> None:
         drv = FakeAXDriver()
@@ -2520,23 +2478,6 @@ class TestR11Regressions(_StateTestCase):
     ambiguity propagation, alias ambiguity, hidden-app model side effects, sentinel tails,
     and corrupt timestamps."""
 
-    def _record(self, tid: str, **extra) -> dict:
-        rec = {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": "Reviewer",
-            "requestedChat": "Reviewer",
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
-        rec.update(extra)
-        return rec
 
     def test_ambiguous_alias_stops_before_later_candidates(self) -> None:
         drv = FakeAXDriver()
@@ -2818,23 +2759,6 @@ class TestR13Regressions(_StateTestCase):
     rows, hidden already-open chats still get the default model, short titles with date
     suffixes are ambiguous, and naive ISO timestamps do not crash the JSON contract."""
 
-    def _record(self, tid: str, **extra) -> dict:
-        rec = {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": "Reviewer",
-            "requestedChat": "Reviewer",
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
-        rec.update(extra)
-        return rec
 
     def test_prefix_press_does_not_count_for_a_full_target(self) -> None:
         bridge = _OpenStub(
@@ -2996,21 +2920,6 @@ class TestR14Regressions(_StateTestCase):
     prefix-only not-found, naive reconcile timestamps do not crash, and Task mode checks
     the Chats menu for truncated-title ambiguity."""
 
-    def _record(self, tid: str, chat: str) -> dict:
-        return {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": chat,
-            "requestedChat": chat,
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
 
     def test_prefix_badge_never_overrides_a_completed_poll(self) -> None:
         full = "Long Project Audit Round 14"
@@ -3142,21 +3051,6 @@ class TestR15Regressions(_StateTestCase):
     full title, an exact row's failed press must still reach menu/search, a disabled new
     chat control is not success, and --out honors its requested mode."""
 
-    def _record(self, tid: str, chat: str) -> dict:
-        return {
-            "schemaVersion": 1,
-            "taskId": tid,
-            "chat": chat,
-            "requestedChat": chat,
-            "status": "in_flight",
-            "replyMode": "ax",
-            "rawMode": False,
-            "baselineTextLen": 0,
-            "baselineChunks": [],
-            "createdAt": gd.now_iso(),
-            "updatedAt": gd.now_iso(),
-            "reply": None,
-        }
 
     def test_hidden_truncated_target_does_not_change_the_model(self) -> None:
         gd.atomic_write_json(self.state_dir / "config.json", {"schemaVersion": 1, "defaultModel": "Neon"})
@@ -3768,6 +3662,182 @@ class TestR24Regressions(unittest.TestCase):
         ok, reason = bridge.write_prompt_and_submit(1, "hello")
         self.assertFalse(ok)
         self.assertEqual(reason, "chat_busy")
+
+
+class TestR29Architecture(_StateTestCase):
+    """Coverage for the extracted gemini_protocol module and refactored internals."""
+
+    def test_protocol_module_and_reexports_stay_consistent(self) -> None:
+        import gemini_ax
+        import gemini_protocol as gp
+
+        self.assertIs(gd.extract_gemini_reply, gp.extract_gemini_reply)
+        self.assertIs(gd.build_framed_prompt, gp.build_framed_prompt)
+        self.assertIs(gemini_ax.classify_title_hits, gp.classify_title_hits)
+        self.assertIs(gemini_ax.titles_match, gp.titles_match)
+        self.assertEqual(gp.preferred_ellipsis_stem("short…", "A very long title…"), "A very long title")
+        self.assertEqual(gp.preferred_ellipsis_stem("short…", "plain title"), "")
+        self.assertEqual(gp.strip_search_time_suffix("Weekly Sync、今天"), "Weekly Sync")
+        self.assertEqual(gp.strip_search_time_suffix("A、B、C"), "A、B、C")
+
+    def test_diagnostic_log_watcher_returns_bool_false_when_dir_missing(self) -> None:
+        import gemini_ax
+
+        watcher = gemini_ax.DiagnosticLogWatcher(Path(self.tmp.name) / "no-such-logs")
+        result = watcher.read_updates()
+        self.assertIs(result, False)
+
+    def test_task_match_context_marker_and_own_title_rules(self) -> None:
+        client = self._client()
+        client.setup()
+        client.save_alias("Logical", "Old Alias")
+
+        framed = self._record("20261129-120000-abc123", "Logical", titleConfirmed=False)
+        cands, own, marker = client._task_match_context(framed)
+        self.assertEqual(cands, ["Old Alias", "Logical"])
+        self.assertEqual(own, [])
+        self.assertEqual(marker, "20261129-120000-abc123")
+
+        raw_short = self._record("t1", "Logical", rawMode=True, sentMessage="hi")
+        _, _, marker_short = client._task_match_context(raw_short)
+        self.assertEqual(marker_short, "")
+
+        long_msg = "Please audit the state machine carefully and report every finding."
+        raw_long = self._record("t2", "Logical", rawMode=True, sentMessage=long_msg)
+        _, _, marker_long = client._task_match_context(raw_long)
+        self.assertEqual(marker_long, long_msg)
+
+
+class TestR29RenameRegressions(unittest.TestCase):
+    """Regression coverage for the R29 rename helper extraction in gemini_ax."""
+
+    def _bridge(self):
+        import gemini_ax
+
+        bridge = gemini_ax.MacOSAXBridge.__new__(gemini_ax.MacOSAXBridge)
+        bridge.retained = []
+        bridge.released = []
+        bridge.cf = types.SimpleNamespace(
+            CFRetain=lambda ref: bridge.retained.append(ref) or ref,
+            CFRelease=lambda ref: bridge.released.append(ref),
+            CFEqual=lambda a, b: a == b,
+            CFGetTypeID=lambda _ref: 7,
+            CFArrayGetTypeID=lambda: 7,
+            CFArrayGetCount=lambda ref: len(ref),
+            CFArrayGetValueAtIndex=lambda ref, idx: ref[idx],
+        )
+        bridge._attrs = {}
+        bridge._attr = lambda name: name  # type: ignore[method-assign]
+        bridge._cfstr = lambda text: f"cf:{text}"  # type: ignore[method-assign]
+        bridge._k_true = True
+        return bridge
+
+    def test_find_rename_target_button_confirms_unique_and_rejects_deep_duplicate(self) -> None:
+        bridge = self._bridge()
+        bridge.get_window_title = lambda _pid: "Target Chat"  # type: ignore[method-assign]
+
+        unique_rows = [(101, {"title": "Target Chat"})] + [
+            (200 + i, {"title": f"Other {i}"}) for i in range(25)
+        ]
+        bridge._iter_sidebar_buttons = lambda _outline, max_items=None: (  # type: ignore[method-assign]
+            unique_rows[:max_items] if max_items is not None else unique_rows
+        )
+        btn, wanted = bridge._find_rename_target_button(1, 99, "Fallback")
+        self.assertEqual(btn, 101)
+        self.assertEqual(wanted, "Target Chat")
+
+        dup_rows = list(unique_rows) + [(999, {"title": "Target Chat"})]
+        bridge._iter_sidebar_buttons = lambda _outline, max_items=None: (  # type: ignore[method-assign]
+            dup_rows[:max_items] if max_items is not None else dup_rows
+        )
+        with patch("time.sleep"):
+            btn_dup, _ = bridge._find_rename_target_button(1, 99, "Fallback")
+        self.assertIsNone(btn_dup)
+
+    def test_find_rename_target_button_accepts_unique_ellipsis_row(self) -> None:
+        bridge = self._bridge()
+        bridge.get_window_title = lambda _pid: "A very long conversation title that continues"  # type: ignore[method-assign]
+        rows = [(301, {"title": "A very long conversation title…"})]
+        bridge._iter_sidebar_buttons = lambda _outline, max_items=None: rows  # type: ignore[method-assign]
+        btn, _ = bridge._find_rename_target_button(1, 99, "Fallback")
+        self.assertEqual(btn, 301)
+
+    def test_open_rename_menu_and_press_handles_present_and_missing_item(self) -> None:
+        bridge = self._bridge()
+        actions: list[tuple[int, str]] = []
+        bridge.perform_action = lambda el, action="AXPress": actions.append((el, action)) or 0  # type: ignore[method-assign]
+        bridge._get_str = lambda el, name: "重命名…" if (el == 501 and name == "AXTitle") else ""  # type: ignore[method-assign]
+
+        def fake_find_found(root, pred, **_kwargs):
+            if root == 10:
+                return 500
+            if root == 500:
+                return 501
+            return None
+
+        bridge._find_element = fake_find_found  # type: ignore[method-assign]
+        self.assertTrue(bridge._open_rename_menu_and_press(2, 10))
+        self.assertIn((501, "AXPress"), actions)
+
+        actions.clear()
+
+        def fake_find_missing(root, pred, **_kwargs):
+            return 500 if root == 10 else None
+
+        bridge._find_element = fake_find_missing  # type: ignore[method-assign]
+        with patch("time.sleep"):
+            # Shorten deadline inside _open_rename_menu_and_press by advancing monotonic on poll
+            ticks = iter([0.0, 0.1, 2.0])
+            with patch("time.monotonic", side_effect=lambda: next(ticks, 2.0)):
+                self.assertFalse(bridge._open_rename_menu_and_press(2, 10))
+        self.assertNotIn((501, "AXPress"), actions)
+
+    def test_submit_rename_dialog_skips_search_fields_and_presses_confirm(self) -> None:
+        bridge = self._bridge()
+        set_calls: list[tuple[int, str, object]] = []
+        pressed: list[int] = []
+        bridge.ax = types.SimpleNamespace(
+            AXUIElementSetAttributeValue=lambda el, attr, val: set_calls.append((el, attr, val)) or 0
+        )
+        bridge.perform_action = lambda el, action="AXPress": pressed.append(el) or 0  # type: ignore[method-assign]
+        bridge._copy_attr = lambda el, name: None  # type: ignore[method-assign]
+
+        attrs = {
+            (20, "AXRole"): "AXTextField",
+            (20, "AXIdentifier"): "gemini_search_text_field",
+            (21, "AXRole"): "AXTextField",
+            (21, "AXIdentifier"): "",
+            (22, "AXRole"): "AXButton",
+            (22, "AXIdentifier"): "action-button-1",
+        }
+        bridge._get_str = lambda el, name: attrs.get((el, name), "")  # type: ignore[method-assign]
+
+        def fake_find(root, pred, **_kwargs):
+            for el in (20, 21, 22):
+                if pred(el, attrs[(el, "AXRole")]):
+                    return el
+            return None
+
+        bridge._find_element = fake_find  # type: ignore[method-assign]
+        self.assertTrue(bridge._submit_rename_dialog(1, 2, "New Title"))
+        self.assertIn((21, "AXValue", "cf:New Title"), set_calls)
+        self.assertEqual(pressed, [22])
+
+    def test_rename_conversation_noop_and_orchestration(self) -> None:
+        bridge = self._bridge()
+        self.assertEqual(bridge.rename_conversation(1, "Same", "Same"), (True, "Same"))
+
+        bridge._app_el = lambda _pid: 1  # type: ignore[method-assign]
+        bridge._find_main_window = lambda _app: 2  # type: ignore[method-assign]
+        bridge._ensure_sidebar_open = lambda _pid, _win: 3  # type: ignore[method-assign]
+        bridge._find_rename_target_button = lambda _pid, _out, cur: (10, cur)  # type: ignore[method-assign]
+        bridge._open_rename_menu_and_press = lambda _win, _btn: True  # type: ignore[method-assign]
+        bridge._submit_rename_dialog = lambda _app, _win, _new: True  # type: ignore[method-assign]
+        bridge.get_window_title = lambda _pid: "Renamed Chat"  # type: ignore[method-assign]
+
+        ok, final = bridge.rename_conversation(1, "Old Chat", "Renamed Chat")
+        self.assertTrue(ok)
+        self.assertEqual(final, "Renamed Chat")
 
 
 if __name__ == "__main__":
