@@ -8,11 +8,8 @@ so any shell script or coding agent can drive Gemini.app Task conversations dire
 from __future__ import annotations
 
 import argparse
-import ctypes
-import ctypes.util
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import errno
 import fcntl
 import hashlib
 import json
@@ -722,10 +719,6 @@ class GeminiDesktopClient:
         data.setdefault("defaultWorkspace", None)
         return data
 
-    def save_config(self, cfg: dict[str, Any]) -> None:
-        with file_lock(self.state_dir / ".config.lock"):
-            atomic_write_json(self.state_dir / "config.json", cfg)
-
     def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
         """Atomically read-modify-write config.json under a cross-process file lock."""
         with file_lock(self.state_dir / ".config.lock"):
@@ -878,22 +871,21 @@ class GeminiDesktopClient:
         seen: list[str] = []
         # Hold the shared UI lock across the whole cycle: pressing one step, releasing, and
         # re-reading lets another process insert its own step and makes both miss the target.
-        with self.ui_lock():
-            with focus_guard(drv, pid):
-                # set_model's preliminary read happened outside the lock; re-check now that
-                # the cycle owns the UI so a concurrent switch cannot make both miss.
-                name_now = drv.get_selected_model(pid) or ""
-                if name_now.lower() == target_l:
-                    return name_now, 0
-                for step in range(max_steps):
-                    self._press_model_menu_unlocked(pairs)
-                    time.sleep(0.35)
-                    name = drv.get_selected_model(pid) or ""
-                    if name.lower() == target_l:
-                        return name, step + 1
-                    if seen and name == seen[-1]:
-                        continue
-                    seen.append(name)
+        with self.ui_guard(drv, pid):
+            # set_model's preliminary read happened outside the lock; re-check now that
+            # the cycle owns the UI so a concurrent switch cannot make both miss.
+            name_now = drv.get_selected_model(pid) or ""
+            if name_now.lower() == target_l:
+                return name_now, 0
+            for step in range(max_steps):
+                self._press_model_menu_unlocked(pairs)
+                time.sleep(0.35)
+                name = drv.get_selected_model(pid) or ""
+                if name.lower() == target_l:
+                    return name, step + 1
+                if seen and name == seen[-1]:
+                    continue
+                seen.append(name)
         raise GeminiCLIError(
             "model_not_found",
             f"Model '{target}' not reachable after {max_steps} steps; saw: {', '.join(seen) or '(none)'}.",
@@ -977,9 +969,8 @@ class GeminiDesktopClient:
                 # Dispatch will refuse to show a hidden window; don't touch the global model.
                 return None
         if not drv.has_usable_main_window(pid):
-            with self.ui_lock():
-                with focus_guard(drv, pid):
-                    ok_win, _ = drv.ensure_main_window_silent(pid)
+            with self.ui_guard(drv, pid):
+                ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
                 return None
         return self.apply_default_model()
@@ -1242,20 +1233,18 @@ class GeminiDesktopClient:
         prompt = init_prompt or clean_title
         drv, pid = self.require_ready_gui()
         with self.ui_guard(drv, pid):
-            # A rename opens an inline editor and activates Gemini; always try to put the
-            # previous front app back (and re-hide a hidden window) on every exit path.
-            with focus_guard(drv, pid):
-                ok, final_title, detail = drv.create_task_conversation(
-                    pid,
-                    target_title=clean_title,
-                    init_prompt=prompt,
-                    workspace_path=ws_path,
-                    workspace_required=workspace_required,
-                    wait_s=wait_sec,
-                    rename=rename,
-                    wait_for_reply=wait_for_reply,
-                    title_settle=TITLE_REWRITE_SETTLE_SEC,
-                )
+            # ui_guard already restores focus and re-hides the app on every exit path.
+            ok, final_title, detail = drv.create_task_conversation(
+                pid,
+                target_title=clean_title,
+                init_prompt=prompt,
+                workspace_path=ws_path,
+                workspace_required=workspace_required,
+                wait_s=wait_sec,
+                rename=rename,
+                wait_for_reply=wait_for_reply,
+                title_settle=TITLE_REWRITE_SETTLE_SEC,
+            )
         if not ok:
             if final_title == "init_requires_confirmation":
                 raise GeminiCLIError(
@@ -1281,12 +1270,6 @@ class GeminiDesktopClient:
         }
 
     @staticmethod
-    def _normalize_title(title: str) -> str:
-        """Collapse whitespace/newlines and strip the quotes Gemini wraps around auto titles."""
-        collapsed = re.sub(r"\s+", " ", title).strip()
-        return collapsed.strip("\"'`“”‘’「」『』").strip()
-
-    @staticmethod
     def _titles_containing_task_id(titles: list[str], tid: str) -> list[str]:
         """Titles that embed this task's id: the most reliable address Gemini cannot rewrite away."""
         if not tid:
@@ -1298,7 +1281,7 @@ class GeminiDesktopClient:
         return out
 
     @classmethod
-    def _title_matches(cls, expected: str, actual: str, method: str = "") -> bool:
+    def _title_matches(cls, expected: str, actual: str) -> bool:
         """Accept an exact window title, a normalized variant, or the truncated sidebar prefix/ellipsis.
 
         Gemini rewrites auto titles several times and wraps multi-line ones in curly quotes,
@@ -1308,8 +1291,8 @@ class GeminiDesktopClient:
             return False
         if actual == expected:
             return True
-        norm_expected = cls._normalize_title(expected)
-        norm_actual = cls._normalize_title(actual)
+        norm_expected = gemini_ax.normalize_title_text(expected)
+        norm_actual = gemini_ax.normalize_title_text(actual)
         if norm_actual and norm_actual == norm_expected:
             return True
         if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
@@ -1317,8 +1300,6 @@ class GeminiDesktopClient:
             # of the name, so compare again with all whitespace removed.
             if re.sub(r"\s+", "", norm_actual) == re.sub(r"\s+", "", norm_expected) and norm_actual:
                 return True
-        if method == "sidebar_prefix" and norm_actual and norm_expected.startswith(norm_actual):
-            return True
         # Either side may be the truncated one, and any open route (sidebar, Chats menu,
         # search) can report the match. Require an actual ellipsis so that an unrelated
         # shorter title is not accepted as a prefix collision.
@@ -1342,29 +1323,8 @@ class GeminiDesktopClient:
 
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
         """Open the first candidate title that actually resolves to the active window."""
-        last_reason = "conversation_not_found"
-        last_idx = len(titles) - 1
-        for idx, cand in enumerate(titles):
-            use_deep = idx == last_idx
-            try:
-                # Restore immediately after the switch press: if the press raised Gemini,
-                # the outer guard would otherwise only fix it after the rest of the scan.
-                with focus_guard(drv, pid):
-                    ok, reason = drv.open_conversation(pid, cand, deep=use_deep)
-            except TypeError:
-                with focus_guard(drv, pid):
-                    ok, reason = drv.open_conversation(pid, cand)
-            if not ok:
-                last_reason = reason
-                if reason == "ambiguous_title":
-                    # Another alias may name a different chat; continuing would hide the
-                    # ambiguity and could silently open the wrong conversation.
-                    return False, "", reason
-                continue
-            actual = drv.get_window_title(pid) or ""
-            if self._title_matches(cand, actual, reason):
-                return True, actual or cand, reason
-        return False, "", last_reason
+        ok, actual, reason, _ = self._open_task_chat(drv, pid, titles, "", ())
+        return ok, actual, reason
 
     def _open_task_chat(
         self,
@@ -1400,7 +1360,7 @@ class GeminiDesktopClient:
                 last_reason = reason
                 continue
             actual = drv.get_window_title(pid) or ""
-            if not self._title_matches(cand, actual, reason):
+            if not self._title_matches(cand, actual):
                 last_reason = "title_verification_failed"
                 continue
             if not marker or any(gemini_ax.titles_equal(t, cand) for t in own_exact):
@@ -1483,7 +1443,7 @@ class GeminiDesktopClient:
                     raise GeminiCLIError(reason, f"Failed to open chat '{chat_title}': {reason}")
             poll = drv.poll_conversation(pid)
         actual = str(poll.get("window_title") or "")
-        if titles and not any(self._title_matches(t, actual, reason) for t in titles):
+        if titles and not any(self._title_matches(t, actual) for t in titles):
             raise GeminiCLIError(
                 "title_verification_failed",
                 f"Expected window title '{chat_title}', got '{actual}'.",
@@ -1650,7 +1610,6 @@ class GeminiDesktopClient:
                             )
                             found = exact_found or any(
                                 self._title_matches(w, e)
-                                or self._title_matches(w, e, "sidebar_ellipsis")
                                 for w in wanted
                                 for e in existing
                             )
@@ -1732,7 +1691,7 @@ class GeminiDesktopClient:
                             fresh_chat
                             and active_title
                             and active_title not in gemini_ax.NEW_CHAT_TITLES
-                            and not self._title_matches(chat_title, active_title, open_reason)
+                            and not self._title_matches(chat_title, active_title)
                             and not seed_matches
                         ):
                             # The chat created moments ago is no longer the active window: another
@@ -1752,7 +1711,7 @@ class GeminiDesktopClient:
                             if (
                                 active_title
                                 and active_title not in gemini_ax.NEW_CHAT_TITLES
-                                and not self._title_matches(chat_title, active_title, reason_reopen)
+                                and not self._title_matches(chat_title, active_title)
                             ):
                                 raise GeminiCLIError(
                                     "fresh_chat_lost",
@@ -1766,7 +1725,7 @@ class GeminiDesktopClient:
                                 # Seen live on our own window; no need to wait again after
                                 # the send to confirm a title exists.
                                 title_confirmed = True
-                        elif not self._title_matches(chat_title, active_title, open_reason):
+                        elif not self._title_matches(chat_title, active_title):
                             raise GeminiCLIError(
                                 "title_verification_failed",
                                 f"Expected '{chat_title}', active window is '{active_title}'.",
@@ -1892,7 +1851,6 @@ class GeminiDesktopClient:
         grace_seconds: float = 4.0,
         max_bytes: int = DEFAULT_MAX_MESSAGE_BYTES,
         max_lines: int = DEFAULT_MAX_MESSAGE_LINES,
-        runtime_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Perform a single non-blocking poll check for an in-flight task."""
         tid = record["taskId"]
@@ -1902,7 +1860,6 @@ class GeminiDesktopClient:
         candidates = list(dict.fromkeys([chat_title, *resolved])) if chat_title != requested_chat else resolved
         reply_mode = record.get("replyMode", "auto")
         raw_mode = bool(record.get("rawMode", False))
-        state = runtime_state if runtime_state is not None else {}
         confirmed_titles = (
             [chat_title] if record.get("titleConfirmed", True) else []
         )
@@ -1949,24 +1906,31 @@ class GeminiDesktopClient:
                     }
                 )
 
-        # 1. Primary channel: structured outbox JSON (honored whenever written)
-        if not raw_mode:
+        def _complete_from_outbox() -> dict[str, Any] | None:
+            if raw_mode:
+                return None
             outbox_msg = self._try_consume_outbox(tid, max(max_bytes * 2, DEFAULT_MAX_RECEIPT_BYTES))
-            if outbox_msg is not None:
-                clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
-                now_ts = now_iso()
-                result = _persist(
-                    {
-                        "status": "completed",
-                        "channel": "outbox_json",
-                        "reply": clipped,
-                        "completedAt": now_ts,
-                        "updatedAt": now_ts,
-                        "lastLookupError": None,
-                    }
-                )
-                self._archive_outbox(tid)
-                return result
+            if outbox_msg is None:
+                return None
+            clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
+            now_ts = now_iso()
+            result = _persist(
+                {
+                    "status": "completed",
+                    "channel": "outbox_json",
+                    "reply": clipped,
+                    "completedAt": now_ts,
+                    "updatedAt": now_ts,
+                    "lastLookupError": None,
+                }
+            )
+            self._archive_outbox(tid)
+            return result
+
+        # 1. Primary channel: structured outbox JSON (honored whenever written)
+        outbox_result = _complete_from_outbox()
+        if outbox_result is not None:
+            return outbox_result
 
         drv, pid = self.require_ready_gui()
 
@@ -1981,7 +1945,7 @@ class GeminiDesktopClient:
 
         def _title_is_candidate(title: str) -> bool:
             return bool(title) and any(
-                self._title_matches(c, title, "sidebar_ellipsis") for c in candidates
+                self._title_matches(c, title) for c in candidates
             )
 
         try:
@@ -2026,7 +1990,7 @@ class GeminiDesktopClient:
 
         def _title_is_own(title: str) -> bool:
             return bool(title) and any(
-                self._title_matches(c, title, "sidebar_ellipsis") for c in own_titles
+                self._title_matches(c, title) for c in own_titles
             )
 
         # Only badges from rows that are this task's own titles (current title, titles it
@@ -2074,12 +2038,6 @@ class GeminiDesktopClient:
                     }
                 )
             if value == "in_progress":
-                state["idle_since"] = None
-                state["stable_since"] = None
-                state["stable_count"] = 0
-                state["last_poll_len"] = None
-                state["last_poll_text"] = None
-                state["saw_activity"] = True
                 # Clear the persisted clocks as well: a one-shot poll runs in a fresh process,
                 # so a stale idleSince/stableSince left on disk would let the next check skip a
                 # grace window it never actually waited for.
@@ -2135,23 +2093,9 @@ class GeminiDesktopClient:
                 return record
 
         # Re-check outbox right before touching UI
-        if not raw_mode:
-            outbox_msg = self._try_consume_outbox(tid, max(max_bytes * 2, DEFAULT_MAX_RECEIPT_BYTES))
-            if outbox_msg is not None:
-                clipped = clip_to_limits(outbox_msg, max_bytes=max_bytes, max_lines=max_lines)
-                now_ts = now_iso()
-                result = _persist(
-                    {
-                        "status": "completed",
-                        "channel": "outbox_json",
-                        "reply": clipped,
-                        "completedAt": now_ts,
-                        "updatedAt": now_ts,
-                        "lastLookupError": None,
-                    }
-                )
-                self._archive_outbox(tid)
-                return result
+        outbox_result = _complete_from_outbox()
+        if outbox_result is not None:
+            return outbox_result
 
         # 3. Fallback / AX capture channel
         ok_win = False
@@ -2231,7 +2175,7 @@ class GeminiDesktopClient:
             return _record_lookup_failure(open_reason or "conversation_not_found")
 
         active_now = str(poll.get("window_title") or "")
-        matched = any(self._title_matches(t, active_now, open_reason) for t in candidates)
+        matched = any(self._title_matches(t, active_now) for t in candidates)
         body_text = " ".join(str(poll.get("text") or "").split())
         if not matched and not (task_marker and task_marker in body_text):
             # Gemini can rewrite the title again after we opened it; the taskId embedded in
@@ -2281,12 +2225,6 @@ class GeminiDesktopClient:
         _clear_stale_attention()
 
         if poll.get("busy"):
-            state["idle_since"] = None
-            state["stable_since"] = None
-            state["stable_count"] = 0
-            state["last_poll_len"] = None
-            state["last_poll_text"] = None
-            state["saw_activity"] = True
             if (
                 record.get("status") != "in_flight"
                 or record.get("lastLookupError")
@@ -2437,7 +2375,6 @@ class GeminiDesktopClient:
         record = self.load_task(task_id)
         started = time.monotonic()
         deadline = started + max(1.0, float(timeout))
-        runtime_state: dict[str, Any] = {}
         attention_warned = False
 
         def _build_completed_result(rec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -2484,7 +2421,6 @@ class GeminiDesktopClient:
                 grace_seconds=grace_seconds,
                 max_bytes=max_bytes,
                 max_lines=max_lines,
-                runtime_state=runtime_state,
             )
             status = record.get("status")
             if status == "completed":
@@ -2539,67 +2475,9 @@ class GeminiDesktopClient:
             time.sleep(max(0.2, float(poll_interval)))
 
 
-_NS_OBJC: dict[str, Any] = {}
-
-
-def _ns_frontmost_pid() -> int | None:
-    """Frontmost PID via NSWorkspace in-process.
-
-    lsappinfo subprocesses were measured lying under load (296 of 866 samples reported a
-    wrong app), which made focus_guard both miss real steals and fight false ones.
-    """
-    if sys.platform != "darwin":
-        return None
-    try:
-        if not _NS_OBJC:
-            ctypes.cdll.LoadLibrary("/System/Library/Frameworks/AppKit.framework/AppKit")
-            objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc") or "libobjc.dylib")
-            objc.objc_getClass.restype = ctypes.c_void_p
-            objc.objc_getClass.argtypes = [ctypes.c_char_p]
-            objc.sel_registerName.restype = ctypes.c_void_p
-            objc.sel_registerName.argtypes = [ctypes.c_char_p]
-            _NS_OBJC["send_ptr"] = ctypes.CFUNCTYPE(
-                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
-            )(("objc_msgSend", objc))
-            _NS_OBJC["send_int"] = ctypes.CFUNCTYPE(
-                ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
-            )(("objc_msgSend", objc))
-            _NS_OBJC["ws"] = _NS_OBJC["send_ptr"](
-                objc.objc_getClass(b"NSWorkspace"), objc.sel_registerName(b"sharedWorkspace")
-            )
-            _NS_OBJC["sel_front"] = objc.sel_registerName(b"frontmostApplication")
-            _NS_OBJC["sel_pid"] = objc.sel_registerName(b"processIdentifier")
-        app = _NS_OBJC["send_ptr"](_NS_OBJC["ws"], _NS_OBJC["sel_front"])
-        if not app:
-            return None
-        return int(_NS_OBJC["send_int"](app, _NS_OBJC["sel_pid"]))
-    except Exception:
-        return None
-
-
 def _frontmost_app_pid() -> int | None:
     """Return the PID of the frontmost application (None when unavailable)."""
-    if sys.platform != "darwin":
-        return None
-    pid = _ns_frontmost_pid()
-    if pid is not None:
-        return pid
-    try:
-        asn = subprocess.run(
-            ["/usr/bin/lsappinfo", "front"], capture_output=True, text=True, timeout=5
-        ).stdout.strip()
-        if not asn:
-            return None
-        info = subprocess.run(
-            ["/usr/bin/lsappinfo", "info", "-only", "pid", asn],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        ).stdout
-        m = re.search(r'"pid"\s*=\s*(\d+)', info)
-        return int(m.group(1)) if m else None
-    except Exception:
-        return None
+    return gemini_ax.front_pid()
 
 
 def _activate_app(pid: int) -> None:

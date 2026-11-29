@@ -530,12 +530,11 @@ class TestCLIFlows(unittest.TestCase):
             _state(part_b_done),
         ]
 
-        runtime_state: dict = {}
         for _ in range(4):
-            record = client.check_task_once(record, grace_seconds=0.0, runtime_state=runtime_state)
+            record = client.check_task_once(record, grace_seconds=0.0)
             self.assertEqual(record["status"], "in_flight")
 
-        record = client.check_task_once(record, grace_seconds=0.0, runtime_state=runtime_state)
+        record = client.check_task_once(record, grace_seconds=0.0)
         self.assertEqual(record["status"], "completed")
         self.assertEqual(record["channel"], "ax_sentinel")
         self.assertEqual(record["reply"], part_b)
@@ -571,7 +570,7 @@ class TestCLIFlows(unittest.TestCase):
             }
         ]
         record["idleSince"] = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
-        out = client.check_task_once(record, runtime_state={})
+        out = client.check_task_once(record)
         self.assertEqual(out.get("status"), "completed")
         self.assertEqual(out.get("reply"), "ok")
 
@@ -1757,9 +1756,9 @@ class TestR5Regressions(unittest.TestCase):
 
     def test_ellipsis_matching_works_both_ways_but_needs_an_ellipsis(self) -> None:
         m = gd.GeminiDesktopClient._title_matches
-        self.assertTrue(m("A very long conversation title", "A very long…", "sidebar_ellipsis"))
-        self.assertTrue(m("A very long…", "A very long conversation title", "sidebar_ellipsis"))
-        self.assertFalse(m("Project Alpha v2", "Project Alpha", "sidebar_ellipsis"))
+        self.assertTrue(m("A very long conversation title", "A very long…"))
+        self.assertTrue(m("A very long…", "A very long conversation title"))
+        self.assertFalse(m("Project Alpha v2", "Project Alpha"))
 
     def test_open_chat_refuses_hidden_windowless_app_without_restoring(self) -> None:
         client = self._client(_HiddenClosedDriver())
@@ -1904,7 +1903,7 @@ class TestR6Regressions(unittest.TestCase):
         self.assertEqual(method, "menubar")
         self.assertTrue(
             gd.GeminiDesktopClient._title_matches(
-                "A very long conversation title…", full, "menubar"
+                "A very long conversation title…", full
             )
         )
 

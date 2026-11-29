@@ -195,14 +195,21 @@ def title_starts_with(title: str, prefix: str) -> bool:
     return bool(np) and normalize_title_text(title).startswith(np)
 
 
+def ellipsis_stem(text: str) -> str:
+    """Normalized title without its trailing ellipsis ("" when not truncated)."""
+    normalized = normalize_title_text(text)
+    if not normalized.endswith(("…", "...")):
+        return ""
+    return normalized.rstrip("….").strip()
+
+
 def titles_ellipsis_match(a: str, b: str) -> bool:
     """True when either title is the other's ellipsized prefix, in either direction."""
     na, nb = normalize_title_text(a), normalize_title_text(b)
     for src, other in ((na, nb), (nb, na)):
-        if src.endswith(("…", "...")):
-            stem = src.rstrip("….").strip()
-            if len(stem) >= 10 and other.startswith(stem):
-                return True
+        stem = ellipsis_stem(src)
+        if len(stem) >= 10 and other.startswith(stem):
+            return True
     return False
 
 
@@ -303,9 +310,6 @@ def _ns_objc() -> dict[str, Any]:
         _NS_CACHE["send_int"] = ctypes.CFUNCTYPE(
             ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p
         )(("objc_msgSend", objc))
-        _NS_CACHE["send_bool3"] = ctypes.CFUNCTYPE(
-            ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_bool
-        )
         # activateWithOptions: takes NSUInteger; a c_bool argument would coerce 3 to 1 and
         # silently drop NSApplicationActivateIgnoringOtherApps.
         _NS_CACHE["send_bool_ulong"] = ctypes.CFUNCTYPE(
@@ -771,38 +775,6 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(wins_ref)
 
-    def close_search_popup(self, pid: int) -> bool:
-        """Close Gemini's untitled floating search window if open."""
-        app_el = self._app_el(pid)
-        closed = False
-        try:
-            wins_ref = self._copy_attr(app_el, "AXWindows")
-            if not wins_ref:
-                return False
-            try:
-                if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
-                    return False
-                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                    if self._get_str(w, "AXSubrole") == "AXStandardWindow" and not self._get_str(w, "AXTitle").strip():
-                        btn = self._find_element(
-                            w,
-                            lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
-                            skip_outline=False,
-                            max_depth=10,
-                        )
-                        if btn is not None:
-                            try:
-                                self.perform_action(btn, "AXPress")
-                                closed = True
-                            finally:
-                                self.cf.CFRelease(btn)
-            finally:
-                self.cf.CFRelease(wins_ref)
-        finally:
-            self.cf.CFRelease(app_el)
-        return closed
-
     def _walk(
         self,
         root_el: int,
@@ -1265,10 +1237,9 @@ class MacOSAXBridge:
     def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:
         def _stem_for(title: str) -> str:
             for cand in (title, target_title):
-                if cand.endswith(("…", "...")):
-                    s = normalize_title_text(cand).rstrip("….").strip()
-                    if len(s) >= 10:
-                        return s
+                s = ellipsis_stem(cand)
+                if len(s) >= 10:
+                    return s
             return ""
 
         mb = self._copy_attr(app_el, "AXMenuBar")
@@ -1559,11 +1530,9 @@ class MacOSAXBridge:
                             return "ambiguous"
                 if hit is not None:
                     try:
-                        expected = ""
-                        if target_title.endswith(("…", "...")):
-                            expected = normalize_title_text(target_title).rstrip("….").strip()
-                            if len(expected) < 10:
-                                expected = ""
+                        expected = ellipsis_stem(target_title)
+                        if len(expected) < 10:
+                            expected = ""
                         pressed = self._press_and_confirm_title(
                             pid, hit, target_title, expected_prefix=expected, timeout_s=0.8
                         )
@@ -1808,10 +1777,9 @@ class MacOSAXBridge:
                                 # sidebar rows, and callers may paste that truncated label
                                 # straight back from `chats`.
                                 for cand in (row_title, target):
-                                    if cand.endswith(("…", "...")):
-                                        s = normalize_title_text(cand).rstrip("….").strip()
-                                        if len(s) >= 10:
-                                            return s
+                                    s = ellipsis_stem(cand)
+                                    if len(s) >= 10:
+                                        return s
                                 return ""
 
                             exact_hits: list[tuple[int, str]] = []
