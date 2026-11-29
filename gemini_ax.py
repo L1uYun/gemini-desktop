@@ -1881,6 +1881,23 @@ class MacOSAXBridge:
                             return False, "ambiguous_title"
                         if fast_result in ("sidebar", "sidebar_ellipsis"):
                             method = fast_result
+                            if deep:
+                                # The last addressing attempt must not pick one of two chats
+                                # that share a label just because the duplicate sits below the
+                                # fast 80-row window.
+                                rest_btns = self._iter_sidebar_buttons(
+                                    outline, max_items=None, start_row=80
+                                )
+                                try:
+                                    probe = _try_press_in_batch(rest_btns, press=False)
+                                finally:
+                                    for btn, _ in rest_btns:
+                                        self.cf.CFRelease(btn)
+                                if probe and (
+                                    target.endswith(("…", "..."))
+                                    or probe in ("match_exact", "match_exact_multi")
+                                ):
+                                    return False, "ambiguous_title"
 
                         if deep and not method:
                             # The first 80 raw rows were just checked; resume after them instead

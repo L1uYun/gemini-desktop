@@ -1431,7 +1431,12 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         return 3 if self.has_sidebar else None
 
     def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0, max_rows=None):  # type: ignore[override]
-        return [(100 + i, {"title": row}) for i, row in enumerate(self.rows)]
+        first = max(0, start_row)
+        stop = len(self.rows) if max_rows is None else min(len(self.rows), first + max_rows)
+        rows = self.rows[first:stop]
+        if max_items is not None:
+            rows = rows[:max_items]
+        return [(100 + first + i, {"title": row}) for i, row in enumerate(rows)]
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
         self.pressed = True
@@ -3636,3 +3641,136 @@ class TestR17Regressions(unittest.TestCase):
         has, reply = gd.extract_gemini_reply(framed + "\nActual answer", tid)
         self.assertFalse(has)
         self.assertEqual(reply, "")
+
+
+class TestR18Regressions(unittest.TestCase):
+    """Guards for the eighteenth review: a rewritten title right after a seeded create is
+    ours, --fail-if-busy must not fire on our own seed generation, deep opens must surface
+    duplicates below the fast sidebar window, raw extraction must cut at the new bubble,
+    hidden apps cannot list folders, and pinned chats must not starve the recent probe."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    class _SeededCreateDriver(FakeAXDriver):
+        """create_chat sends the seed, then Gemini rewrites the auto title."""
+
+        def __init__(self, status: str, first_title: str, live_title: str) -> None:
+            super().__init__()
+            self.status = status
+            self.first_title = first_title
+            self.live_title = live_title
+            self.seed = ""
+
+        def create_task_conversation(self, pid, target_title, init_prompt, **kwargs):
+            self.seed = init_prompt
+            self.active_title = self.first_title
+            return True, self.first_title, self.status
+
+        def poll_conversation(self, pid: int) -> dict:
+            self.active_title = self.live_title
+            return {
+                "has_window": True,
+                "window_title": self.live_title,
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": [self.seed, "seed reply"],
+                "text": f"{self.seed}\nseed reply",
+                "truncated": False,
+            }
+
+        def wait_for_chat_title(self, pid: int, timeout_s: float = 3.0) -> str:
+            return self.active_title
+
+    def test_seeded_create_adopts_a_rewritten_title_instead_of_fresh_chat_lost(self) -> None:
+        for status, first in (
+            ("auto_title_pending", ""),
+            ("auto_titled", "Auto V1"),
+        ):
+            drv = self._SeededCreateDriver(status, first, "Auto V2")
+            client = self._client(drv)
+            record = client.dispatch_task(
+                "My Review",
+                "hello",
+                create_if_missing=True,
+                rename_on_create=True,
+                wait_for_reply_on_create=False,
+                poll_interval=0.01,
+            )
+            self.assertEqual(record["chat"], "Auto V2")
+            self.assertTrue(drv.submitted, "the real prompt must be sent after adopting the title")
+
+    def test_fail_if_busy_waits_out_our_own_seed_generation(self) -> None:
+        class BusySeedDriver(TestR18Regressions._SeededCreateDriver):
+            def __init__(self) -> None:
+                super().__init__("auto_title_pending", "", "Auto V1")
+                self.busy_polls = 0
+
+            def poll_conversation(self, pid: int) -> dict:
+                info = super().poll_conversation(pid)
+                if self.busy_polls < 2:
+                    self.busy_polls += 1
+                    info["busy"] = True
+                return info
+
+        drv = BusySeedDriver()
+        client = self._client(drv)
+        record = client.dispatch_task(
+            "My Review",
+            "hello",
+            create_if_missing=True,
+            rename_on_create=True,
+            wait_for_reply_on_create=False,
+            fail_if_busy=True,
+            busy_wait_timeout=10,
+            poll_interval=0.01,
+        )
+        self.assertEqual(drv.busy_polls, 2)
+        self.assertTrue(drv.submitted)
+        self.assertEqual(record["status"], "in_flight")
+
+    def test_duplicate_below_the_fast_sidebar_window_is_ambiguous(self) -> None:
+        rows = ["Target Chat"] + [f"Filler {i}" for i in range(79)] + ["Target Chat"]
+        bridge = _PagedOpenStub(
+            has_sidebar=True, rows=rows, menu_ok=False, after_title="Target Chat"
+        )
+        ok, reason = bridge.open_conversation(1, "Target Chat", deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+
+    def test_raw_reply_cuts_at_the_new_user_bubble(self) -> None:
+        has, reply = gd.extract_gemini_reply(
+            "",
+            "20261129-210000-r18raw",
+            baseline_chunks=["OK"],
+            current_chunks=["OK", "Older turn Q", "Older turn A", "OK", "New Q", "New A"],
+            raw_mode=True,
+            sent_message="OK",
+        )
+        self.assertFalse(has)
+        self.assertEqual(reply, "New Q\nNew A")
+
+    def test_hidden_app_cannot_list_folders(self) -> None:
+        drv = FakeAXDriver()
+        drv.hidden = True
+        client = self._client(drv)
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.list_folders()
+        self.assertEqual(ctx.exception.code, "app_hidden")
+
+    def test_recent_probe_scans_past_a_large_pinned_block(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": f"Pinned {i}", "pinned": True, "badge": None} for i in range(12)
+        ] + [
+            {"title": "Recent A", "pinned": False, "badge": None},
+            {"title": "Recent B", "pinned": False, "badge": None},
+        ]
+        client = self._client(drv)
+        self.assertEqual(client._recent_chat_titles(drv, 1, limit=2), ["Recent A", "Recent B"])

@@ -457,12 +457,34 @@ def extract_gemini_reply(
                     if last_start_idx == -1 or idx < last_start_idx:
                         cut_idx = max(cut_idx, idx + 1)
 
+        # Raw mode has no start marker, so locate the new user bubble directly. The stored
+        # baseline is only a tail and may repeat earlier in the transcript (a short "OK"
+        # prompt), which made the forward block search cut at the older turn.
+        raw_bubble_end = 0
+        if raw_mode and sent_message and last_start_idx == -1:
+            sent_norm = sent_message.strip()
+            sent_lines = [ln.strip() for ln in sent_norm.splitlines() if ln.strip()]
+            if sent_norm:
+                matches = [idx for idx, ch in enumerate(chunks) if ch.strip() == sent_norm]
+                if not matches and len(sent_lines) >= 2:
+                    span = len(sent_lines)
+                    for idx in range(len(chunks) - span + 1):
+                        if [c.strip() for c in chunks[idx : idx + span]] == sent_lines:
+                            matches.append(idx + span - 1)
+                if matches:
+                    # Prefer a match that still has content after it: the final chunk can
+                    # be a reply that repeats the prompt verbatim.
+                    non_final = [idx for idx in matches if idx < len(chunks) - 1]
+                    raw_bubble_end = (non_final or matches)[-1] + 1
+        if raw_bubble_end:
+            cut_idx = max(cut_idx, raw_bubble_end)
+
         baseline_already_passed = (
             bool(base)
             and last_start_idx != -1
             and base[-1] in chunks[:last_start_idx]
         )
-        if base and not baseline_already_passed:
+        if base and not baseline_already_passed and not raw_bubble_end:
             if last_start_idx == -1:
                 # The stored baseline may be a clipped tail (C4..C11) while the transcript
                 # still starts at C0. Locate the whole stored block first; comparing only
@@ -1180,6 +1202,13 @@ class GeminiDesktopClient:
         self.setup()
         drv, pid = self.require_ready_gui()
         self._refuse_hidden_without_window(drv, pid)
+        if drv.is_hidden(pid):
+            # Verified live: a hidden app enumerates the folder menu as empty even when
+            # folders are bookmarked, so an empty list would be a lie.
+            raise GeminiCLIError(
+                "app_hidden",
+                "Gemini 当前处于隐藏状态，文件夹菜单无法可靠读取；请先让窗口出现再重试。",
+            )
         with self.ui_guard(drv, pid):
             ok_win, _ = drv.ensure_main_window_silent(pid)
             if not ok_win:
@@ -1297,6 +1326,22 @@ class GeminiDesktopClient:
         # shorter title is not accepted as a prefix collision.
         return gemini_ax.titles_ellipsis_match(actual, expected)
 
+    @staticmethod
+    def _poll_starts_with_seed(poll: dict[str, Any], seed: str) -> bool:
+        """True when the transcript's first bubble is exactly the seed prompt we sent."""
+        want = seed.strip()
+        if not want:
+            return False
+        chunks = poll.get("chunks")
+        if isinstance(chunks, list):
+            first = next(
+                (str(c).strip() for c in chunks if c is not None and str(c).strip()), ""
+            )
+            if first:
+                return first == want or first.startswith(want + "\n")
+        body = str(poll.get("text") or "").strip()
+        return bool(body) and (body == want or body.startswith(want + "\n"))
+
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
         """Open the first candidate title that actually resolves to the active window."""
         last_reason = "conversation_not_found"
@@ -1387,7 +1432,9 @@ class GeminiDesktopClient:
         row after the pinned block. Several titles are returned because concurrent
         --no-wait dispatches put a renamed chat at row 2 or 3, not always row 1.
         """
-        info = drv.list_conversations(pid, include_menubar=False, max_sidebar=max(limit * 2, 8))
+        # Pinned chats stay at the top forever; leaving room for only one screen of rows
+        # meant a handful of pinned chats hid every recent one from the probe.
+        info = drv.list_conversations(pid, include_menubar=False, max_sidebar=max(limit * 4, 40))
         titles = [
             str(c["title"])
             for c in info.get("conversations", [])
@@ -1565,6 +1612,7 @@ class GeminiDesktopClient:
             # "fresh chat prepared" and "prompt sent" lets another process switch or create
             # a chat, and this prompt would land there instead.
             fresh_chat = False
+            fresh_seeded = False
             title_confirmed = True
             just_created = False
             create_pending = bool(create_if_missing)
@@ -1672,11 +1720,18 @@ class GeminiDesktopClient:
                                 chat_title = opened_title
                         poll = drv.poll_conversation(pid)
                         active_title = str(poll.get("window_title") or "")
+                        # A seeded create (rename flow) sends the requested title as the first
+                        # message; Gemini then rewrites the auto title. That rewrite is not a
+                        # hijack, and the first bubble still proves the window is ours.
+                        seed_matches = fresh_seeded and self._poll_starts_with_seed(
+                            poll, requested_title
+                        )
                         if (
                             fresh_chat
                             and active_title
                             and active_title not in gemini_ax.NEW_CHAT_TITLES
                             and not self._title_matches(chat_title, active_title, open_reason)
+                            and not seed_matches
                         ):
                             # The chat created moments ago is no longer the active window: another
                             # process switched the UI between creation and submit. Re-open ours by
@@ -1706,6 +1761,9 @@ class GeminiDesktopClient:
                                 if active_title != chat_title:
                                     self.save_alias_safe(requested_title, active_title)
                                 chat_title = active_title
+                                # Seen live on our own window; no need to wait again after
+                                # the send to confirm a title exists.
+                                title_confirmed = True
                         elif not self._title_matches(chat_title, active_title, open_reason):
                             raise GeminiCLIError(
                                 "title_verification_failed",
@@ -1722,15 +1780,16 @@ class GeminiDesktopClient:
                                 exit_code=EXIT_NEEDS_ATTENTION,
                             )
                         if poll.get("busy"):
-                            bypass_own_busy = just_created
-                            just_created = False
-                            if (fail_if_busy and not bypass_own_busy) or time.monotonic() >= deadline:
+                            # Keep bypassing --fail-if-busy while our own just-created seed
+                            # reply is still generating; the deadline still bounds the wait.
+                            if (fail_if_busy and not just_created) or time.monotonic() >= deadline:
                                 raise GeminiCLIError(
                                     "chat_busy",
                                     f"Chat '{chat_title}' is currently busy generating a response.",
                                     exit_code=EXIT_BUSY,
                                 )
                         else:
+                            just_created = False
                             if ws_path_eff and not fresh_chat and drv.is_hidden(pid):
                                 msg = (
                                     "Gemini 处于隐藏状态，无法附加工作区；"
@@ -1772,7 +1831,7 @@ class GeminiDesktopClient:
                             if fresh_chat:
                                 # Record the auto-generated title now so later polls can find the chat.
                                 named = drv.wait_for_chat_title(pid, timeout_s=3.0)
-                                title_confirmed = bool(named)
+                                title_confirmed = bool(named) or title_confirmed
                                 if named:
                                     self.save_alias_safe(requested_title, named)
                                     chat_title = named
@@ -1788,7 +1847,11 @@ class GeminiDesktopClient:
                     )
                     chat_title = created["chat"]
                     title_confirmed = created.get("renameStatus") != "auto_title_pending"
-                    fresh_chat = created.get("renameStatus") in ("auto_titled", "auto_title_pending")
+                    # create_chat already sent the seed prompt, so the active window is ours
+                    # even if Gemini rewrote the title again before the next poll. Trusting
+                    # the live title avoids reopening by a stale name (fresh_chat_lost).
+                    fresh_chat = True
+                    fresh_seeded = True
                     just_created = True
                     deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
                     continue
