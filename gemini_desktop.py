@@ -1414,7 +1414,6 @@ class GeminiDesktopClient:
         self.setup()
         titles = self.resolve_chat_titles(chat_title) if chat_title else []
         drv, pid = self.require_ready_gui()
-        reason = ""
         self._refuse_hidden_without_window(drv, pid)
         with self.ui_guard(drv, pid):
             ok_win, _ = drv.ensure_main_window_silent(pid)
@@ -1661,10 +1660,10 @@ class GeminiDesktopClient:
                                 deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
                     if not rename_create_pending:
                         if fresh_chat:
-                            # We just created this chat, so it is already the active window; locating it
-                            # again by its requested title would miss (Gemini renamed it) and cost a
-                            # full sidebar walk plus a search fallback.
-                            open_reason = "freshly_created"
+                            # We just created this chat, so it is already the active window;
+                            # locating it again by its requested title would miss (Gemini
+                            # renamed it) and cost a full sidebar walk plus a search fallback.
+                            pass
                         else:
                             cand_titles = list(dict.fromkeys([chat_title, *self.resolve_chat_titles(requested_title)]))
                             ok_open, opened_title, open_reason = self._open_any_title(
@@ -1709,7 +1708,7 @@ class GeminiDesktopClient:
                             re_cands = list(
                                 dict.fromkeys([chat_title, *self.resolve_chat_titles(requested_title)])
                             )
-                            ok_reopen, reopened, reason_reopen = self._open_any_title(drv, pid, re_cands)
+                            ok_reopen, _, _ = self._open_any_title(drv, pid, re_cands)
                             if not ok_reopen:
                                 raise GeminiCLIError(
                                     "fresh_chat_lost",
@@ -2098,14 +2097,9 @@ class GeminiDesktopClient:
             return record
         if idle_wall and effective_grace > 0 and not needs_attention_now:
             elapsed = iso_age_seconds(idle_wall)
-            if elapsed is None:
-                # A corrupt timestamp parses as elapsed 0 on every poll; rewrite it so the
-                # grace window can actually elapse instead of holding the task forever.
-                _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
-                return record
-            if elapsed < 0:
-                # A wall-clock jump backwards makes elapsed negative forever; restart the
-                # grace window instead of waiting for a timestamp in the future.
+            if elapsed is None or elapsed < 0:
+                # A corrupt timestamp parses as elapsed 0 forever, and a backwards wall-clock
+                # jump makes it negative forever; either way rewrite it so grace can elapse.
                 _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
                 return record
             if elapsed < effective_grace:

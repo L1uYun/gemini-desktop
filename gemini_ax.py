@@ -121,12 +121,6 @@ CLARIFYING_CARD_MARKERS = (
     "澄清问题",
 )
 
-DIAGNOSTIC_START_MARKERS = (
-    "addStreamingConversation",
-    "agentModeTask: started",
-    "agentModeTask: planReceived",
-    "finishSending",
-)
 DIAGNOSTIC_ACTIVITY_MARKERS = (
     "addStreamingConversation",
     "agentModeTask: started",
@@ -416,6 +410,18 @@ def _force_front_pid(pid: int) -> bool:
         return False
 
 
+def _cfstr_to_py(cf: Any, ref: int) -> str:
+    """Decode a CFString reference to Python ("" when it is not a string)."""
+    if cf.CFGetTypeID(ref) != cf.CFStringGetTypeID():
+        return ""
+    length = int(cf.CFStringGetLength(ref))
+    cap = max(64, int(cf.CFStringGetMaximumSizeForEncoding(length, 0x08000100)) + 1)
+    buf = ctypes.create_string_buffer(cap)
+    if not cf.CFStringGetCString(ref, buf, cap, 0x08000100):
+        return ""
+    return buf.value.decode("utf-8", errors="replace")
+
+
 def _bundle_id_for_pid(pid: int) -> str | None:
     """Bundle identifier of a running app, read in-process."""
     try:
@@ -427,12 +433,7 @@ def _bundle_id_for_pid(pid: int) -> str | None:
         if not raw:
             return None
         cf, _, _ = _load_frameworks()
-        length = int(cf.CFStringGetLength(raw))
-        size = int(cf.CFStringGetMaximumSizeForEncoding(length, 0x08000100)) + 1
-        buf = ctypes.create_string_buffer(size)
-        if not cf.CFStringGetCString(raw, buf, size, 0x08000100):
-            return None
-        return buf.value.decode("utf-8", "replace")
+        return _cfstr_to_py(cf, int(raw)) or None
     except Exception:
         return None
 
@@ -664,7 +665,7 @@ class MacOSAXBridge:
     def __init__(self) -> None:
         if sys.platform != "darwin":
             raise RuntimeError("macos_only")
-        self.cf, self.ax, self.cg = _load_frameworks()
+        self.cf, self.ax, _ = _load_frameworks()
         self._attrs = {
             name: self._cfstr(name)
             for name in (
@@ -728,14 +729,7 @@ class MacOSAXBridge:
         if not ref:
             return ""
         try:
-            if self.cf.CFGetTypeID(ref) != self.cf.CFStringGetTypeID():
-                return ""
-            length = int(self.cf.CFStringGetLength(ref))
-            cap = max(64, int(self.cf.CFStringGetMaximumSizeForEncoding(length, self._K_CF_STRING_UTF8)) + 1)
-            buf = ctypes.create_string_buffer(cap)
-            if self.cf.CFStringGetCString(ref, buf, cap, self._K_CF_STRING_UTF8):
-                return buf.value.decode("utf-8", errors="replace")
-            return ""
+            return _cfstr_to_py(self.cf, ref)
         finally:
             self.cf.CFRelease(ref)
 
@@ -763,11 +757,9 @@ class MacOSAXBridge:
                 for i in range(n):
                     item = int(self.cf.CFArrayGetValueAtIndex(out.value, i))
                     if self.cf.CFGetTypeID(item) == str_tid:
-                        length = int(self.cf.CFStringGetLength(item))
-                        cap = max(64, int(self.cf.CFStringGetMaximumSizeForEncoding(length, self._K_CF_STRING_UTF8)) + 1)
-                        buf = ctypes.create_string_buffer(cap)
-                        if self.cf.CFStringGetCString(item, buf, cap, self._K_CF_STRING_UTF8):
-                            actions.append(buf.value.decode("utf-8", errors="replace"))
+                        val = _cfstr_to_py(self.cf, item)
+                        if val:
+                            actions.append(val)
         finally:
             self.cf.CFRelease(out.value)
         return actions
@@ -3018,8 +3010,7 @@ class MacOSAXBridge:
         last_reply = ""
         title_changed_at = time.monotonic()
         while time.monotonic() < deadline:
-            s_start, s_done = watcher.read_updates()
-            if s_done:
+            if watcher.read_updates():
                 saw_done = True
             poll = self.poll_conversation(pid)
             if poll.get("confirmation_card"):
@@ -3089,15 +3080,13 @@ class DiagnosticLogWatcher:
         self.current_log = newest
         self.offset = 0
         self.tail_buf = ""
-        self.saw_start = False
-        self.saw_recent_activity = False
         if newest is not None:
             try:
                 self.offset = newest.stat().st_size
             except OSError:
                 self.offset = 0
 
-    def read_updates(self) -> tuple[bool, bool]:
+    def read_updates(self) -> bool:
         if not self.log_dir.is_dir():
             return False, False
         newest = self._newest_log()
@@ -3133,21 +3122,15 @@ class DiagnosticLogWatcher:
                 pass
 
         if not chunks:
-            self.saw_recent_activity = False
-            return self.saw_start, False
+            return False
 
         combined = self.tail_buf + "".join(chunks)
-        for m in DIAGNOSTIC_START_MARKERS:
-            if m in combined:
-                self.saw_start = True
-                break
         last_done = max((combined.rfind(m) for m in DIAGNOSTIC_DONE_MARKERS), default=-1)
         last_act = max((combined.rfind(m) for m in DIAGNOSTIC_ACTIVITY_MARKERS), default=-1)
         saw_done = last_done != -1 and last_done > last_act
-        self.saw_recent_activity = last_act > last_done
         if saw_done or combined.endswith("\n"):
             self.tail_buf = ""
         else:
             nl = combined.rfind("\n")
             self.tail_buf = (combined[nl + 1:] if nl != -1 else combined)[-256:]
-        return self.saw_start, saw_done
+        return saw_done

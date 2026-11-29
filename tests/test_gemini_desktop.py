@@ -90,6 +90,8 @@ class FakeAXDriver:
         return [f["name"] if isinstance(f, dict) else str(f) for f in self.folders]
 
     def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
+        if getattr(self, "open_error", None):
+            return False, self.open_error
         if target_title == self.active_title:
             return True, "already_open"
         for c in self.conversations:
@@ -181,6 +183,18 @@ class FakeAXDriver:
         return True, final, ("renamed" if rename else "auto_titled")
 
 
+class _StateTestCase(unittest.TestCase):
+    """Temporary state dir + client factory shared by the regression suites."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+
 class TestPromptAndExtraction(unittest.TestCase):
     def test_split_sentinel_prompt_echo_immunity(self) -> None:
         tid = "20261127-120000-abc123"
@@ -257,14 +271,12 @@ class TestPromptAndExtraction(unittest.TestCase):
         self.assertEqual(reply, "OK，已收到。")
 
 
-class TestCLIFlows(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.drv = FakeAXDriver()
+class _CLITestCase(_StateTestCase):
+    """CLI-level harness: one FakeAXDriver and captured stdout/stderr."""
 
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
+    def setUp(self) -> None:
+        super().setUp()
+        self.drv = FakeAXDriver()
 
     def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
         out_buf = io.StringIO()
@@ -273,6 +285,8 @@ class TestCLIFlows(unittest.TestCase):
             code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
         return code, out_buf.getvalue(), err_buf.getvalue()
 
+
+class TestCLIFlows(_CLITestCase):
     def test_chats_and_folders(self) -> None:
         code, out, _ = self._run_cli(["chats", "--json"])
         self.assertEqual(code, gd.EXIT_OK)
@@ -628,23 +642,8 @@ class TestAXThinkingSummaryFilter(unittest.TestCase):
         self.assertFalse(bridge._is_thinking_summary_heading(20, ""))
 
 
-class TestCreateChatRenamePolicy(unittest.TestCase):
+class TestCreateChatRenamePolicy(_CLITestCase):
     """Renaming opens Gemini's inline editor and activates the app, so it is opt-in only."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.drv = FakeAXDriver()
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
-        out_buf = io.StringIO()
-        err_buf = io.StringIO()
-        with patch.object(sys, "stdout", out_buf), patch.object(sys, "stderr", err_buf):
-            code = gd.main(["--state-dir", str(self.state_dir), *argv], ax_driver=self.drv)
-        return code, out_buf.getvalue(), err_buf.getvalue()
 
     def test_new_does_not_rename_by_default(self) -> None:
         code, out, err = self._run_cli(["new", "--title", "鹈鹕测试", "--json"])
@@ -860,16 +859,8 @@ class TestTitleAddressing(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
-class TestAuditRegressions(unittest.TestCase):
+class TestAuditRegressions(_StateTestCase):
     """Guards for the blockers found by the independent audit (B2/B4/B5/B6/B7)."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def _record(self, tid: str) -> dict:
         return {
@@ -1126,8 +1117,6 @@ class TestDefaultWorkspace(unittest.TestCase):
         self.assertEqual(self.client.resolve_workspace(None, True), (None, False))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class _PressStub(gd.gemini_ax.MacOSAXBridge):
@@ -1389,8 +1378,14 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         menu_ok: bool = True,
         after_title: str = "",
         initial_title: str = "Some other chat",
+        row_id_base: int = 100,
+        menu_title: str | None = None,
+        search_result: str = "",
     ) -> None:
         self.has_sidebar = has_sidebar
+        self.row_id_base = row_id_base
+        self.menu_title = menu_title
+        self.search_result = search_result
         self.initial_title = initial_title
         self.rows = rows or []
         self.menu_ok = menu_ok
@@ -1435,7 +1430,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         rows = self.rows[first:stop]
         if max_items is not None:
             rows = rows[:max_items]
-        return [(100 + first + i, {"title": row}) for i, row in enumerate(rows)]
+        return [(self.row_id_base + first + i, {"title": row}) for i, row in enumerate(rows)]
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
         self.pressed = True
@@ -1446,13 +1441,13 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         self.menu_calls += 1
         if self.menu_ok:
             self.pressed = True
-            self.after_title = target_title
+            self.after_title = self.menu_title or target_title
             return "menubar"
         return ""
 
     def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> str:  # type: ignore[override]
         self.search_calls += 1
-        return ""
+        return self.search_result
 
 
 class TestR4OpenRoutes(unittest.TestCase):
@@ -1489,16 +1484,8 @@ class TestR4OpenRoutes(unittest.TestCase):
         self.assertEqual(method, "sidebar_ellipsis")
 
 
-class TestR4ReplyAndTaskRecords(unittest.TestCase):
+class TestR4ReplyAndTaskRecords(_StateTestCase):
     """R4-4/R4-9/R4-10: reply extraction, task-record symlinks and shrinking transcripts."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_baseline_anchor_does_not_cut_a_reused_heading(self) -> None:
         tid = "20261128-150000-aaaaaa"
@@ -1677,19 +1664,12 @@ class _HiddenClosedDriver(FakeAXDriver):
         raise AssertionError("a hidden app without a window must not be restored")
 
 
-class _HiddenOpenDriver(FakeAXDriver):
-    def is_hidden(self, pid: int) -> bool:
-        return True
-
-    def has_usable_main_window(self, pid: int) -> bool:
-        return True
-
-
 class _MenuStub(gd.gemini_ax.MacOSAXBridge):
     """Chats-menu double for truncated-title lookup."""
 
-    def __init__(self, full_title: str) -> None:
-        self.full_title = full_title
+    def __init__(self, titles: str | list[str]) -> None:
+        self.titles = [titles] if isinstance(titles, str) else list(titles)
+        self.full_title = self.titles[0] if self.titles else ""
         self.pressed = False
         self.cf = types.SimpleNamespace(
             CFRelease=lambda ref: None, CFRetain=lambda ref: None
@@ -1706,10 +1686,13 @@ class _MenuStub(gd.gemini_ax.MacOSAXBridge):
         return None
 
     def _get_str(self, el, name):  # type: ignore[override]
-        return self.full_title if (el == 7 and name == "AXTitle") else ""
+        if name != "AXTitle" or el < 100 or el - 100 >= len(self.titles):
+            return ""
+        return self.titles[el - 100]
 
     def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
-        visitor(7, "AXMenuItem")
+        for idx in range(len(self.titles)):
+            visitor(100 + idx, "AXMenuItem")
         return False
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
@@ -1720,16 +1703,8 @@ class _MenuStub(gd.gemini_ax.MacOSAXBridge):
         return self.full_title if self.pressed else "Other chat"
 
 
-class TestR5Regressions(unittest.TestCase):
+class TestR5Regressions(_StateTestCase):
     """Guards for the fifth independent review: record size, ellipsis matching, hidden window."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_task_record_larger_than_receipt_limit_is_readable(self) -> None:
         client = self._client()
@@ -1787,7 +1762,8 @@ class TestR5Regressions(unittest.TestCase):
     def test_explicit_workspace_on_hidden_app_fails_instead_of_sending_without_it(self) -> None:
         ws = Path(self.tmp.name) / "ws"
         ws.mkdir()
-        drv = _HiddenOpenDriver()
+        drv = FakeAXDriver()
+        drv.hidden = True
         drv.active_title = "Reviewer"
         client = self._client(drv)
         with self.assertRaises(gd.GeminiCLIError) as ctx:
@@ -1847,20 +1823,6 @@ class TestR5Regressions(unittest.TestCase):
         )
 
 
-class _MenuOpenStub(_OpenStub):
-    """Task-mode open where the Chats menu switches to a full title while the target is truncated."""
-
-    def __init__(self, full_title: str) -> None:
-        super().__init__(has_sidebar=False, menu_ok=True)
-        self.full_title = full_title
-
-    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:  # type: ignore[override]
-        self.menu_calls += 1
-        self.pressed = True
-        self.after_title = self.full_title
-        return "menubar"
-
-
 class _PrepareOrderStub(gd.gemini_ax.MacOSAXBridge):
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -1886,18 +1848,10 @@ class _PrepareOrderStub(gd.gemini_ax.MacOSAXBridge):
         return True
 
 
-class TestR6Regressions(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
-
+class TestR6Regressions(_StateTestCase):
     def test_truncated_title_opened_from_the_chats_menu_passes_verification(self) -> None:
         full = "A very long conversation title that continues"
-        bridge = _MenuOpenStub(full)
+        bridge = _OpenStub(has_sidebar=False, menu_ok=True, menu_title=full)
         ok, method = bridge.open_conversation(1, "A very long conversation title…", deep=True)
         self.assertTrue(ok)
         self.assertEqual(method, "menubar")
@@ -2038,15 +1992,7 @@ class _RenameFallbackDriver(FakeAXDriver):
         return True, "Auto Title", "auto_titled"
 
 
-class TestR7Regressions(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
-
+class TestR7Regressions(_StateTestCase):
     def _record(self, tid: str, chat: str) -> dict:
         return {
             "schemaVersion": 1,
@@ -2208,27 +2154,6 @@ class TestR7Regressions(unittest.TestCase):
         self.assertIn('"confirmationCard": "ActionCardRemyConfirmationCard"', out.getvalue())
 
 
-class _MenuMultiStub(_MenuStub):
-    def __init__(self, titles: list[str]) -> None:
-        super().__init__(titles[0] if titles else "")
-        self.titles = titles
-
-    def _walk(self, root, visitor, **kwargs):  # type: ignore[override]
-        for idx in range(len(self.titles)):
-            visitor(100 + idx, "AXMenuItem")
-        return False
-
-    def _get_str(self, el, name):  # type: ignore[override]
-        if name != "AXTitle" or el < 100 or el - 100 >= len(self.titles):
-            return ""
-        return self.titles[el - 100]
-
-    def get_window_title(self, pid: int):  # type: ignore[override]
-        # A successful press switches to the first item's full title; keep the pre-press
-        # title distinct so the prefix guard can judge properly.
-        return self.titles[0] if self.pressed else "Other chat"
-
-
 class _ChipStub(gd.gemini_ax.MacOSAXBridge):
     def __init__(self, nodes: list[tuple[int, str]], attrs: dict, texts: dict) -> None:
         self.nodes = nodes
@@ -2248,15 +2173,7 @@ class _ChipStub(gd.gemini_ax.MacOSAXBridge):
         return self.texts.get(el, [])
 
 
-class TestR8Regressions(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
-
+class TestR8Regressions(_StateTestCase):
     def _record(self, tid: str, chat: str = "Reviewer") -> dict:
         return {
             "schemaVersion": 1,
@@ -2274,7 +2191,7 @@ class TestR8Regressions(unittest.TestCase):
         }
 
     def test_chats_menu_does_not_guess_between_shared_prefix_items(self) -> None:
-        bridge = _MenuMultiStub(
+        bridge = _MenuStub(
             ["Very Long Project Audit Round 1", "Very Long Project Audit Round 2"]
         )
         self.assertEqual(
@@ -2417,15 +2334,7 @@ class TestR8Regressions(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "workspace_not_found")
 
 
-class TestR9Regressions(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
-
+class TestR9Regressions(_StateTestCase):
     def test_identical_truncated_labels_are_treated_as_ambiguous(self) -> None:
         label = "Very Long Project Title…"
         bridge = _OpenStub(
@@ -2469,18 +2378,6 @@ class TestR9Regressions(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "needs_attention")
 
 
-class _PagedOpenStub(_OpenStub):
-    """open_conversation double whose sidebar is scanned in fast (80) and deep batches."""
-
-    def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0, max_rows=None):  # type: ignore[override]
-        first = max(0, start_row)
-        stop = len(self.rows) if max_rows is None else min(len(self.rows), first + max_rows)
-        rows = self.rows[first:stop]
-        if max_items is not None:
-            rows = rows[:max_items]
-        return [(1000 + first + i, {"title": row}) for i, row in enumerate(rows)]
-
-
 class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
     """Search-overlay double: only gemini_search_row_* elements are real result rows."""
 
@@ -2509,25 +2406,10 @@ class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
         return ""
 
 
-class _PrefixOpenFailDriver(FakeAXDriver):
-    """A prefix-only dedupe hit whose open cannot verify the requested long title."""
-
-    def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
-        return False, "title_verification_failed"
-
-
-class TestR12Regressions(unittest.TestCase):
+class TestR12Regressions(_StateTestCase):
     """Guards for the twelfth review: prefix-only dedupe must not block --create, badges
     must not cross chats, outbox receipts survive a failed completion write, and a unique
     exact row wins over longer chats that truncate to the same prefix."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def _record(self, tid: str, chat: str) -> dict:
         return {
@@ -2546,7 +2428,8 @@ class TestR12Regressions(unittest.TestCase):
         }
 
     def test_prefix_only_dedupe_falls_back_to_create(self) -> None:
-        drv = _PrefixOpenFailDriver()
+        drv = FakeAXDriver()
+        drv.open_error = "title_verification_failed"
         drv.conversations = [
             {"title": "Gemini Desktop R12 Code Review…", "pinned": False, "badge": None}
         ]
@@ -2613,7 +2496,7 @@ class TestR12Regressions(unittest.TestCase):
         self.assertEqual(method, "sidebar")
 
     def test_chats_menu_unique_exact_item_beats_two_prefix_items(self) -> None:
-        bridge = _MenuMultiStub(
+        bridge = _MenuStub(
             ["Weekly Review", "Weekly Review Alpha…", "Weekly Review Beta…"]
         )
         self.assertEqual(
@@ -2632,24 +2515,10 @@ class TestR12Regressions(unittest.TestCase):
         self.assertTrue(ambiguous)
 
 
-class _SearchAmbiguousStub(_OpenStub):
-    def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> str:  # type: ignore[override]
-        self.search_calls += 1
-        return "ambiguous"
-
-
-class TestR11Regressions(unittest.TestCase):
+class TestR11Regressions(_StateTestCase):
     """Guards for the eleventh independent review: search overlay memory safety and
     ambiguity propagation, alias ambiguity, hidden-app model side effects, sentinel tails,
     and corrupt timestamps."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def _record(self, tid: str, **extra) -> dict:
         rec = {
@@ -2699,12 +2568,12 @@ class TestR11Regressions(unittest.TestCase):
 
     def test_chats_menu_exact_and_prefix_rows_are_ambiguous(self) -> None:
         target = "Same Title…"
-        bridge = _MenuMultiStub([target, "Same Title Extra"])
+        bridge = _MenuStub([target, "Same Title Extra"])
         self.assertEqual(bridge._press_menubar_conversation(1, 2, target), "ambiguous")
         self.assertFalse(bridge.pressed)
 
     def test_search_ambiguity_is_propagated_not_reported_as_not_found(self) -> None:
-        bridge = _SearchAmbiguousStub(has_sidebar=False, menu_ok=False)
+        bridge = _OpenStub(has_sidebar=False, menu_ok=False, search_result="ambiguous")
         ok, reason = bridge.open_conversation(1, "Some Chat", deep=True)
         self.assertFalse(ok)
         self.assertEqual(reason, "ambiguous_title")
@@ -2776,17 +2645,9 @@ class TestR11Regressions(unittest.TestCase):
         )
 
 
-class TestR10Regressions(unittest.TestCase):
+class TestR10Regressions(_StateTestCase):
     """Guards for the tenth independent review: ambiguity must stop every route, and raw
     dispatches must be re-found by their sent text, not an absent taskId."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_fast_batch_duplicate_exact_titles_stop_before_the_menu(self) -> None:
         bridge = _OpenStub(
@@ -2802,7 +2663,7 @@ class TestR10Regressions(unittest.TestCase):
 
     def test_deep_batch_second_match_after_a_failed_press_is_ambiguous(self) -> None:
         rows = ["Same Title", *[f"Filler chat {i}" for i in range(1, 80)], "Same Title"]
-        bridge = _PagedOpenStub(has_sidebar=True, rows=rows)
+        bridge = _OpenStub(has_sidebar=True, rows=rows)
         ok, reason = bridge.open_conversation(1, "Same Title", deep=True)
         self.assertFalse(ok)
         self.assertEqual(reason, "ambiguous_title")
@@ -2811,7 +2672,7 @@ class TestR10Regressions(unittest.TestCase):
         self.assertEqual(bridge.menu_calls, 0)
 
     def test_chats_menu_duplicate_exact_titles_are_ambiguous(self) -> None:
-        bridge = _MenuMultiStub(["Same Title", "Same Title"])
+        bridge = _MenuStub(["Same Title", "Same Title"])
         self.assertEqual(bridge._press_menubar_conversation(1, 2, "Same Title"), "ambiguous")
         self.assertFalse(bridge.pressed)
 
@@ -2937,11 +2798,11 @@ class TestR10Regressions(unittest.TestCase):
         self.assertEqual((name, steps), ("Oxygen", 2))
 
 
-class _PerElementOpenStub(_PagedOpenStub):
+class _PerElementOpenStub(_OpenStub):
     """Paged sidebar where each row press switches to that row's real window title."""
 
     def __init__(self, rows: list[str], window_titles: list[str]) -> None:
-        super().__init__(has_sidebar=True, rows=rows)
+        super().__init__(has_sidebar=True, rows=rows, row_id_base=1000)
         self.window_titles = window_titles
 
     def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
@@ -2952,18 +2813,10 @@ class _PerElementOpenStub(_PagedOpenStub):
         return -25205
 
 
-class TestR13Regressions(unittest.TestCase):
+class TestR13Regressions(_StateTestCase):
     """Guards for the thirteenth review: prefix-only presses must not skip deeper exact
     rows, hidden already-open chats still get the default model, short titles with date
     suffixes are ambiguous, and naive ISO timestamps do not crash the JSON contract."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def _record(self, tid: str, **extra) -> dict:
         rec = {
@@ -3137,24 +2990,11 @@ class _TaskModeAmbiguityStub(gd.gemini_ax.MacOSAXBridge):
         return self.names
 
 
-class _NotFoundOpenDriver(FakeAXDriver):
-    def open_conversation(self, pid: int, target_title: str, deep: bool = True) -> tuple[bool, str]:
-        return False, "conversation_not_found"
-
-
-class TestR14Regressions(unittest.TestCase):
+class TestR14Regressions(_StateTestCase):
     """Guards for the fourteenth review: prefix badges never override the opened chat,
     duplicate sidebar labels stay visible to ambiguity checks, --create retries on a
     prefix-only not-found, naive reconcile timestamps do not crash, and Task mode checks
     the Chats menu for truncated-title ambiguity."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def _record(self, tid: str, chat: str) -> dict:
         return {
@@ -3210,7 +3050,8 @@ class TestR14Regressions(unittest.TestCase):
         )
 
     def test_create_retries_when_prefix_open_reports_not_found(self) -> None:
-        drv = _NotFoundOpenDriver()
+        drv = FakeAXDriver()
+        drv.open_error = "conversation_not_found"
         drv.conversations = [
             {"title": "Gemini Desktop R12 Code Review…", "pinned": False, "badge": None}
         ]
@@ -3295,19 +3136,11 @@ class _DisabledNewChatStub(gd.gemini_ax.MacOSAXBridge):
         return "Existing chat"
 
 
-class TestR15Regressions(unittest.TestCase):
+class TestR15Regressions(_StateTestCase):
     """Guards for the fifteenth review: hidden truncated titles must not change the model,
     search matching must not press transcript/first-hit rows, probe aliases must store the
     full title, an exact row's failed press must still reach menu/search, a disabled new
     chat control is not success, and --out honors its requested mode."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def _record(self, tid: str, chat: str) -> dict:
         return {
@@ -3425,18 +3258,10 @@ class _NoSearchUiStub(gd.gemini_ax.MacOSAXBridge):
         return 0
 
 
-class TestR16Regressions(unittest.TestCase):
+class TestR16Regressions(_StateTestCase):
     """Guards for the sixteenth review: aliases of a reused logical name must not adopt
     another chat, clipped baselines must still anchor, search must not write unrelated
     text fields, and deep prefix rows must not block the menu retry of an exact row."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_clipped_baseline_is_found_as_a_block(self) -> None:
         tid = "20261129-180000-r16ext"
@@ -3537,18 +3362,10 @@ class _AttachRemoveStub(gd.gemini_ax.MacOSAXBridge):
         return 0
 
 
-class TestR17Regressions(unittest.TestCase):
+class TestR17Regressions(_StateTestCase):
     """Guards for the seventeenth review: unconfirmed titles must not skip marker checks,
     ambiguity aborts task opening, existing workspaces are never detached, menu actions are
     not conversations, and missing defaults degrade to a warning."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_unconfirmed_requested_title_does_not_skip_the_marker(self) -> None:
         drv = FakeAXDriver()
@@ -3630,7 +3447,7 @@ class TestR17Regressions(unittest.TestCase):
         self.assertFalse(ambiguous)
 
     def test_menu_action_items_are_not_conversations(self) -> None:
-        bridge = _MenuMultiStub(["搜索", "Target"])
+        bridge = _MenuStub(["搜索", "Target"])
         self.assertEqual(bridge._press_menubar_conversation(1, 2, "搜索"), "")
         self.assertFalse(bridge.pressed)
 
@@ -3642,19 +3459,11 @@ class TestR17Regressions(unittest.TestCase):
         self.assertEqual(reply, "")
 
 
-class TestR18Regressions(unittest.TestCase):
+class TestR18Regressions(_StateTestCase):
     """Guards for the eighteenth review: a rewritten title right after a seeded create is
     ours, --fail-if-busy must not fire on our own seed generation, deep opens must surface
     duplicates below the fast sidebar window, raw extraction must cut at the new bubble,
     hidden apps cannot list folders, and pinned chats must not starve the recent probe."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     class _SeededCreateDriver(FakeAXDriver):
         """create_chat sends the seed, then Gemini rewrites the auto title."""
@@ -3766,18 +3575,10 @@ class TestR18Regressions(unittest.TestCase):
         self.assertEqual(client._recent_chat_titles(drv, 1, limit=2), ["Recent A", "Recent B"])
 
 
-class TestR19Regressions(unittest.TestCase):
+class TestR19Regressions(_StateTestCase):
     """Guards for the nineteenth review: an unconfirmed auto title must stay unconfirmed,
     raw extraction must search the sent bubble only after the baseline, and a truncated
     hit must treat an identical truncated row below the fast window as ambiguous."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_missing_auto_title_keeps_title_confirmed_false(self) -> None:
         class UntitledDriver(FakeAXDriver):
@@ -3816,18 +3617,10 @@ class TestR19Regressions(unittest.TestCase):
         self.assertEqual(reply, "New answer")
 
 
-class TestR21Regressions(unittest.TestCase):
+class TestR21Regressions(_StateTestCase):
     """Guards for the twenty-first review: short raw prompts cannot verify a recent
     chat by taskId, CRLF prompts are stripped from the echoed bubble, and a fast
     sidebar hit must not trigger a full sidebar rescan."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.state_dir = Path(self.tmp.name) / "state"
-        self.addCleanup(self.tmp.cleanup)
-
-    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
-        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
 
     def test_short_raw_prompt_probe_does_not_adopt_a_stranger(self) -> None:
         drv = FakeAXDriver()
@@ -3975,3 +3768,7 @@ class TestR24Regressions(unittest.TestCase):
         ok, reason = bridge.write_prompt_and_submit(1, "hello")
         self.assertFalse(ok)
         self.assertEqual(reason, "chat_busy")
+
+
+if __name__ == "__main__":
+    unittest.main()
