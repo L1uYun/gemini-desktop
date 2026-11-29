@@ -525,7 +525,9 @@ def extract_gemini_reply(
             cut = next((p for p in positions if "--- TASK ---" in raw_reply[p:]), positions[0])
             after = raw_reply[cut + len(start_marker):]
             if "--- TASK ---" in after:
-                after = after.split("--- TASK ---", 1)[1]
+                # The body after the header is the user's prompt. With no chunk list there
+                # is no boundary between it and the reply, so do not return either.
+                return False, ""
             raw_reply = after
         elif baseline_text and raw_reply.startswith(baseline_text):
             raw_reply = raw_reply[len(baseline_text) :]
@@ -904,7 +906,15 @@ class GeminiDesktopClient:
             return None, False
         default = self.config().get("defaultWorkspace")
         if isinstance(default, str) and default.strip():
-            return default.strip(), False
+            default_path = Path(default).expanduser()
+            if not default_path.is_dir():
+                print(
+                    f"gemini-desktop: warning: defaultWorkspace '{default_path}' is missing; "
+                    "continuing without a workspace",
+                    file=sys.stderr,
+                )
+                return None, False
+            return str(default_path), False
         return None, False
 
     def apply_default_model(self) -> dict[str, Any] | None:
@@ -1342,6 +1352,8 @@ class GeminiDesktopClient:
                 with focus_guard(drv, pid):
                     ok, reason = drv.open_conversation(pid, cand)
             if not ok:
+                if reason == "ambiguous_title":
+                    return False, "", reason, None
                 last_reason = reason
                 continue
             actual = drv.get_window_title(pid) or ""
@@ -1553,6 +1565,8 @@ class GeminiDesktopClient:
             # "fresh chat prepared" and "prompt sent" lets another process switch or create
             # a chat, and this prompt would land there instead.
             fresh_chat = False
+            title_confirmed = True
+            just_created = False
             create_pending = bool(create_if_missing)
             rename_create_pending = False
             # Set when dedupe matched only via a truncated sidebar row and opening that row
@@ -1619,6 +1633,7 @@ class GeminiDesktopClient:
                                         prep_reason, f"Could not create a new chat: {prep_reason}."
                                     )
                                 fresh_chat = True
+                                just_created = True
                                 # The requested title is what the user asked for; the alias
                                 # may point at a deleted conversation and must not seed the
                                 # new chat's title hint or rename target.
@@ -1707,7 +1722,9 @@ class GeminiDesktopClient:
                                 exit_code=EXIT_NEEDS_ATTENTION,
                             )
                         if poll.get("busy"):
-                            if fail_if_busy or time.monotonic() >= deadline:
+                            bypass_own_busy = just_created
+                            just_created = False
+                            if (fail_if_busy and not bypass_own_busy) or time.monotonic() >= deadline:
                                 raise GeminiCLIError(
                                     "chat_busy",
                                     f"Chat '{chat_title}' is currently busy generating a response.",
@@ -1723,7 +1740,9 @@ class GeminiDesktopClient:
                                     raise GeminiCLIError("workspace_attach_failed", msg)
                                 print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
                             elif ws_path_eff and not fresh_chat:
-                                ok_ws, ws_reason = drv.attach_workspace_folder(pid, ws_path_eff)
+                                ok_ws, ws_reason = drv.attach_workspace_folder(
+                                    pid, ws_path_eff, allow_default_removal=fresh_chat
+                                )
                                 if not ok_ws:
                                     msg = f"Workspace '{ws_path_eff}' not attached: {ws_reason}"
                                     if workspace_required:
@@ -1753,6 +1772,7 @@ class GeminiDesktopClient:
                             if fresh_chat:
                                 # Record the auto-generated title now so later polls can find the chat.
                                 named = drv.wait_for_chat_title(pid, timeout_s=3.0)
+                                title_confirmed = bool(named)
                                 if named:
                                     self.save_alias_safe(requested_title, named)
                                     chat_title = named
@@ -1767,7 +1787,9 @@ class GeminiDesktopClient:
                         wait_for_reply=wait_for_reply_on_create,
                     )
                     chat_title = created["chat"]
+                    title_confirmed = created.get("renameStatus") != "auto_title_pending"
                     fresh_chat = created.get("renameStatus") in ("auto_titled", "auto_title_pending")
+                    just_created = True
                     deadline = time.monotonic() + max(1.0, float(busy_wait_timeout))
                     continue
                 time.sleep(min(poll_interval, 2.0))
@@ -1778,6 +1800,7 @@ class GeminiDesktopClient:
                 "taskId": tid,
                 "chat": chat_title,
                 "requestedChat": requested_title,
+                "titleConfirmed": title_confirmed,
                 "status": "in_flight",
                 "replyMode": reply_mode,
                 "rawMode": raw_mode,
@@ -1815,10 +1838,13 @@ class GeminiDesktopClient:
         reply_mode = record.get("replyMode", "auto")
         raw_mode = bool(record.get("rawMode", False))
         state = runtime_state if runtime_state is not None else {}
+        confirmed_titles = (
+            [chat_title] if record.get("titleConfirmed", True) else []
+        )
         own_titles = list(
             dict.fromkeys(
                 [
-                    chat_title,
+                    *confirmed_titles,
                     *[
                         t
                         for t in (record.get("observedTitles") or [])

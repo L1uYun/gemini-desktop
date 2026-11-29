@@ -119,8 +119,6 @@ Gemini 会自动给对话起标题，并在回复完成后**再改写一次**（
 如果 Gemini 在 3 秒观察窗后继续改写标题，后续轮询可能找不到这个对话并返回
 `conversation_not_found`（不会认错对话）。需要可靠续接时用默认模式，或让提示词更长。
 
-`new` 和 `ask --create` **默认不重命名**——Gemini 的重命名会弹出内联编辑器并抢键盘焦点。
-需要固定标题时显式加 `--rename`，接受约 1 秒的前台激活。
 
 ### 完成判定
 
@@ -172,7 +170,8 @@ gemini-desktop model --clear-default      # 取消约束
 
 ## 默认工作区
 
-在 `config.json` 里写 `defaultWorkspace`，`ask` / `new` 就会默认挂载这个目录：
+在 `config.json` 里写 `defaultWorkspace`，`ask` / `new` 就会默认挂载这个目录。
+目录不存在时只打印警告并按“不挂载”继续；显式传 `--workspace` 时仍会报错。
 
 ```json
 {"schemaVersion": 1, "defaultWorkspace": "/Users/you/agentwork"}
@@ -198,7 +197,7 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 ## 开发
 
 ```bash
-./scripts/check.sh    # 164 项离线单测，不碰真实 Gemini
+./scripts/check.sh    # 171 项离线单测，不碰真实 Gemini
 ```
 
 仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。

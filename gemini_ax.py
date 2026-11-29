@@ -209,8 +209,30 @@ def titles_ellipsis_match(a: str, b: str) -> bool:
 # Search result labels append a relative time after the title ("…、40秒钟", "…、昨天").
 # Only strip shapes that really look like a time, so a title containing "、" survives.
 _SEARCH_TIME_SUFFIX_RE = re.compile(
-    r"[、,，]\s*(?:刚刚|今天|昨天|前天|上周|上个月|"
-    r"\d+\s*(?:秒|秒钟|分钟|小时|天|周|个月|年)(?:前|钟)?)\s*$"
+    r"[、,，]\s*(?:"
+    r"刚刚|今天|昨天|前天|上周|上个月|"
+    r"Today|Yesterday|Last week|"
+    r"\d+\s*(?:秒|秒钟|分钟|小时|天|周|个月|年)(?:前|钟)?|"
+    r"\d+\s*(?:m|min|h|hr|d|w|mo|y)|"
+    r"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+\d{1,2}|"
+    r"\d{4}年\d{1,2}月\d{1,2}日|"
+    r"\d{1,2}月\d{1,2}日"
+    r")\s*$"
+)
+
+
+# Items in the Chats menu that are actions, not conversations.
+MENU_ACTION_ITEMS = frozenset(
+    {
+        "近期对话",
+        "查看所有对话",
+        "搜索",
+        "新对话",
+        "recent chats",
+        "view all chats",
+        "search",
+        "new chat",
+    }
 )
 
 
@@ -1164,10 +1186,6 @@ class MacOSAXBridge:
         mb = self._copy_attr(app_el, "AXMenuBar")
         if not mb:
             return []
-        skip_items = {
-            "近期对话", "查看所有对话", "搜索",
-            "recent chats", "view all chats", "search",
-        }
         names: list[str] = []
         try:
             chat_menu = self._find_element(
@@ -1182,7 +1200,7 @@ class MacOSAXBridge:
                 def _visit(el: int, role: str) -> bool:
                     if role == "AXMenuItem":
                         t = self._get_str(el, "AXTitle").strip()
-                        if t and t.lower() not in skip_items and t not in names:
+                        if t and t.lower() not in MENU_ACTION_ITEMS and t not in names:
                             names.append(t)
                     return False
 
@@ -1270,10 +1288,13 @@ class MacOSAXBridge:
 
                 def _collect(el: int, role: str) -> bool:
                     if role == "AXMenuItem":
+                        title = self._get_str(el, "AXTitle").strip()
+                        if not title or title.lower() in MENU_ACTION_ITEMS:
+                            return False
                         # _walk releases the borrowed AXChildren array before returning; hold
                         # our own reference until the chosen item has been pressed.
                         self.cf.CFRetain(el)
-                        items.append((el, self._get_str(el, "AXTitle").strip()))
+                        items.append((el, title))
                     return False
 
                 try:
@@ -2386,7 +2407,9 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(app_el)
 
-    def attach_workspace_folder(self, pid: int, workspace_path: str) -> tuple[bool, str]:
+    def attach_workspace_folder(
+        self, pid: int, workspace_path: str, *, allow_default_removal: bool = False
+    ) -> tuple[bool, str]:
         target_res = Path(workspace_path).expanduser().resolve()
         target_dir = str(target_res)
         target_name = target_res.name
@@ -2400,7 +2423,7 @@ class MacOSAXBridge:
                     return True, "already_attached"
 
                 folders_btn = self._find_folders_button(win)
-                if folders_btn is None:
+                if folders_btn is None and allow_default_removal:
                     # Gemini attaches default folder (e.g. Documents) with a '移除'/'Remove' chip button.
                     remove_btn = self._find_element(
                         win,
@@ -2948,7 +2971,9 @@ class MacOSAXBridge:
         if not self.ensure_task_mode(pid):
             return False, "switch_task_mode_failed"
         if workspace_path:
-            ok_ws, ws_reason = self.attach_workspace_folder(pid, workspace_path)
+            ok_ws, ws_reason = self.attach_workspace_folder(
+                pid, workspace_path, allow_default_removal=True
+            )
             if not ok_ws:
                 if workspace_required:
                     return False, ws_reason

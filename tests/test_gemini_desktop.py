@@ -122,7 +122,9 @@ class FakeAXDriver:
         self.submitted.append((self.active_title, prompt_text))
         return True, "submitted_composer_cleared"
 
-    def attach_workspace_folder(self, pid: int, workspace_path: str) -> tuple[bool, str]:
+    def attach_workspace_folder(
+        self, pid: int, workspace_path: str, *, allow_default_removal: bool = False
+    ) -> tuple[bool, str]:
         self.attached = getattr(self, "attached", [])
         self.attached.append(workspace_path)
         return True, "already_attached"
@@ -1095,8 +1097,10 @@ class TestDefaultWorkspace(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.state = Path(self._tmp.name)
+        self.ws = self.state / "ws"
+        self.ws.mkdir()
         (self.state / "config.json").write_text(
-            json.dumps({"schemaVersion": 1, "defaultWorkspace": "/tmp/ws"}), encoding="utf-8"
+            json.dumps({"schemaVersion": 1, "defaultWorkspace": str(self.ws)}), encoding="utf-8"
         )
         self.client = gd.GeminiDesktopClient(state_dir=self.state)
 
@@ -1107,7 +1111,17 @@ class TestDefaultWorkspace(unittest.TestCase):
         self.assertEqual(self.client.resolve_workspace("/x", False), ("/x", True))
 
     def test_default_workspace_used_when_omitted(self) -> None:
-        self.assertEqual(self.client.resolve_workspace(None, False), ("/tmp/ws", False))
+        self.assertEqual(self.client.resolve_workspace(None, False), (str(self.ws), False))
+
+    def test_missing_default_workspace_is_skipped_with_a_warning(self) -> None:
+        gd.atomic_write_json(
+            self.state / "config.json",
+            {"schemaVersion": 1, "defaultWorkspace": str(self.state / "gone")},
+        )
+        err = io.StringIO()
+        with patch.object(sys, "stderr", err):
+            self.assertEqual(self.client.resolve_workspace(None, False), (None, False))
+        self.assertIn("defaultWorkspace", err.getvalue())
 
     def test_no_workspace_opts_out(self) -> None:
         self.assertEqual(self.client.resolve_workspace(None, True), (None, False))
@@ -3492,3 +3506,133 @@ class TestR16Regressions(unittest.TestCase):
         ok, method = bridge.open_conversation(1, "Weekly Review", deep=True)
         self.assertTrue(ok)
         self.assertEqual(method, "menubar")
+
+
+class _AttachRemoveStub(gd.gemini_ax.MacOSAXBridge):
+    def __init__(self) -> None:
+        self.pressed = False
+        self.cf = types.SimpleNamespace(CFRelease=lambda ref: None)
+
+    def _app_el(self, pid: int) -> int:  # type: ignore[override]
+        return 1
+
+    def _find_main_window(self, app_el: int):  # type: ignore[override]
+        return 2
+
+    def _has_folder_chip(self, win: int, target_dir: str, target_name: str) -> bool:  # type: ignore[override]
+        return False
+
+    def _find_folders_button(self, win: int):  # type: ignore[override]
+        return None
+
+    def _find_element(self, root, pred, **kwargs):  # type: ignore[override]
+        return 7
+
+    def perform_action(self, el: int, action: str) -> int:  # type: ignore[override]
+        self.pressed = True
+        return 0
+
+
+class TestR17Regressions(unittest.TestCase):
+    """Guards for the seventeenth review: unconfirmed titles must not skip marker checks,
+    ambiguity aborts task opening, existing workspaces are never detached, menu actions are
+    not conversations, and missing defaults degrade to a warning."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_unconfirmed_requested_title_does_not_skip_the_marker(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = [{"title": "Daily", "pinned": False, "badge": None}]
+        drv.active_title = "Daily"
+        drv.poll_states["Daily"] = [
+            {
+                "has_window": True,
+                "window_title": "Daily",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": ["Old historical reply from last month"],
+                "text": "Old historical reply from last month",
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-200000-r17unc"
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Daily",
+            "requestedChat": "Daily",
+            "titleConfirmed": False,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": False,
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": gd.now_iso(),
+            "updatedAt": gd.now_iso(),
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out.get("status"), "in_flight")
+        self.assertIsNone(out.get("reply"))
+        self.assertIsNotNone(out.get("lastLookupError"))
+
+    def test_task_open_aborts_on_ambiguous_title(self) -> None:
+        drv = FakeAXDriver()
+        calls: list[str] = []
+
+        def open_conv(pid: int, title: str, deep: bool = True) -> tuple[bool, str]:
+            calls.append(title)
+            if title == "A":
+                return False, "ambiguous_title"
+            drv.active_title = title
+            return True, "sidebar"
+
+        drv.open_conversation = open_conv  # type: ignore[assignment]
+        client = self._client(drv)
+        ok, _, reason, _ = client._open_task_chat(drv, 4242, ["A", "B"], "tid", [])
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")
+        self.assertEqual(calls, ["A"])
+
+    def test_existing_chat_workspace_is_never_removed(self) -> None:
+        stub = _AttachRemoveStub()
+        ok, reason = stub.attach_workspace_folder(1, "/tmp/current-ws", allow_default_removal=False)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "folders_button_not_found")
+        self.assertFalse(stub.pressed, "an existing workspace chip must not be removed")
+        stub2 = _AttachRemoveStub()
+        ok, reason = stub2.attach_workspace_folder(1, "/tmp/current-ws", allow_default_removal=True)
+        self.assertFalse(ok)
+        self.assertTrue(stub2.pressed, "a fresh chat may clear Gemini's default folder")
+
+    def test_english_search_suffix_matches_the_title(self) -> None:
+        stub = _SearchRowStub([(1, "gemini_search_row_1", "Weekly Sync, Yesterday")])
+        hit, ambiguous = stub._unique_search_row([9], "Weekly Sync")
+        self.assertEqual(hit, 1)
+        self.assertFalse(ambiguous)
+        stub2 = _SearchRowStub([(1, "gemini_search_row_1", "R3 Review、11月28日")])
+        hit, ambiguous = stub2._unique_search_row([9], "R3 Review")
+        self.assertEqual(hit, 1)
+        self.assertFalse(ambiguous)
+
+    def test_menu_action_items_are_not_conversations(self) -> None:
+        bridge = _MenuMultiStub(["搜索", "Target"])
+        self.assertEqual(bridge._press_menubar_conversation(1, 2, "搜索"), "")
+        self.assertFalse(bridge.pressed)
+
+    def test_text_only_echo_never_leaks_the_user_prompt(self) -> None:
+        tid = "20261129-200001-r17txt"
+        framed = gd.build_framed_prompt(tid, "SECRET PROMPT LINE", Path("/tmp/x.json"), reply_mode="auto")
+        has, reply = gd.extract_gemini_reply(framed + "\nActual answer", tid)
+        self.assertFalse(has)
+        self.assertEqual(reply, "")
