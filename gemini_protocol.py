@@ -6,6 +6,7 @@ Shared by gemini_ax.py (macOS Accessibility driver) and gemini_desktop.py (CLI/s
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 import re
 from typing import Any
@@ -212,86 +213,107 @@ def normalize_title_text(title: str) -> str:
     return collapsed.strip("\"'`“”‘’「」『』").strip()
 
 
-def titles_equal(a: str, b: str) -> bool:
-    """Normalized title equality; an empty title never matches anything."""
-    na = normalize_title_text(a)
-    return bool(na) and na == normalize_title_text(b)
+@dataclass(frozen=True)
+class TitleHit:
+    element: Any
+    title: str
+    kind: str  # "exact" | "stem_exact" | "ellipsis"
 
 
-def title_starts_with(title: str, prefix: str) -> bool:
-    """Normalized prefix test for sidebar labels Gemini truncated with an ellipsis."""
-    np = normalize_title_text(prefix)
-    return bool(np) and normalize_title_text(title).startswith(np)
+@dataclass(frozen=True)
+class TitleMatch:
+    exact: tuple[TitleHit, ...]
+    ellipsis: tuple[TitleHit, ...]
+    ambiguous: bool
+    stem_exact: tuple[TitleHit, ...] = ()
+
+    @property
+    def unique_hit(self) -> TitleHit | None:
+        if self.ambiguous:
+            return None
+        if len(self.exact) == 1:
+            return self.exact[0]
+        if not self.exact:
+            secondary = (*self.stem_exact, *self.ellipsis)
+            if len(secondary) == 1:
+                return secondary[0]
+        return None
+
+    @property
+    def has_any(self) -> bool:
+        return bool(self.exact or self.stem_exact or self.ellipsis)
 
 
-def ellipsis_stem(text: str) -> str:
-    """Normalized title without its trailing ellipsis ("" when not truncated)."""
-    normalized = normalize_title_text(text)
-    if not normalized.endswith(("…", "...")):
-        return ""
-    return normalized.rstrip("….").strip()
+@dataclass(frozen=True)
+class AddressingPolicy:
+    name: str
+    fast_rows: int | None = None
+    deep: bool = False
+    allow_stem_exact: bool = False
+    press_timeout_s: float = 0.8
 
 
-def preferred_ellipsis_stem(*candidates: str, min_len: int = 10) -> str:
-    """Return the first candidate's ellipsized stem meeting min_len, or ''."""
+def ellipsis_stem(*candidates: str, min_len: int = 10) -> str:
+    """Return the first candidate's normalized stem without trailing ellipsis if >= min_len."""
     for cand in candidates:
-        stem = ellipsis_stem(cand)
-        if len(stem) >= min_len:
-            return stem
+        normalized = normalize_title_text(cand)
+        if normalized.endswith(("…", "...")):
+            stem = normalized.rstrip("….").strip()
+            if len(stem) >= min_len:
+                return stem
     return ""
 
 
-def titles_ellipsis_match(a: str, b: str) -> bool:
-    """True when either title is the other's ellipsized prefix, in either direction."""
-    na, nb = normalize_title_text(a), normalize_title_text(b)
-    for src, other in ((na, nb), (nb, na)):
+def titles_match(expected: str, actual: str, *, mode: str = "any") -> bool:
+    """Compare conversation titles under exact, prefix, ellipsis, or any (default) mode."""
+    if not actual or not expected:
+        return False
+    if mode == "any" and actual == expected:
+        return True
+    norm_exp = normalize_title_text(expected)
+    norm_act = normalize_title_text(actual)
+    if not norm_exp or not norm_act:
+        return False
+    if mode == "exact":
+        return norm_exp == norm_act
+    if mode == "prefix":
+        return norm_act.startswith(norm_exp)
+    if mode == "any":
+        if norm_act == norm_exp:
+            return True
+        if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
+            if re.sub(r"\s+", "", norm_act) == re.sub(r"\s+", "", norm_exp):
+                return True
+    for src, other in ((norm_exp, norm_act), (norm_act, norm_exp)):
         stem = ellipsis_stem(src)
-        if len(stem) >= 10 and other.startswith(stem):
+        if stem and other.startswith(stem):
             return True
     return False
 
 
-def titles_match(expected: str, actual: str) -> bool:
-    """Accept an exact, normalized, whitespace-collapsed multi-line, or ellipsized title.
-
-    Gemini rewrites auto titles several times and wraps multi-line ones in curly quotes;
-    every entry point compares titles by this one rule.
-    """
-    if not actual:
-        return False
-    if actual == expected:
-        return True
-    norm_expected = normalize_title_text(expected)
-    norm_actual = normalize_title_text(actual)
-    if norm_actual and norm_actual == norm_expected:
-        return True
-    if "\n" in actual or "\r" in actual or "\n" in expected or "\r" in expected:
-        if re.sub(r"\s+", "", norm_actual) == re.sub(r"\s+", "", norm_expected) and norm_actual:
-            return True
-    return titles_ellipsis_match(actual, expected)
-
-
 def classify_title_hits(
-    items: list[tuple[Any, str]], target: str
-) -> tuple[list[tuple[Any, str]], list[tuple[Any, str]], bool]:
-    """Split (element, title) rows into exact and ellipsized hits, and flag ambiguity.
-
-    Exact rows are never also counted as ellipsis hits. For a truncated target every
-    matching row (exact or prefix) is a candidate, so two of them are ambiguous; for a
-    full target a unique exact row wins and deeper prefix rows are different chats.
-    """
-    exact: list[tuple[Any, str]] = []
-    ellipsis: list[tuple[Any, str]] = []
+    items: list[tuple[Any, str]], target: str, *, allow_stem_exact: bool = False
+) -> TitleMatch:
+    """Split (element, title) rows into exact / stem_exact / ellipsis hits and flag ambiguity."""
+    exact: list[TitleHit] = []
+    stem_exact: list[TitleHit] = []
+    ellipsis: list[TitleHit] = []
     for el, title in items:
-        if titles_equal(title, target):
-            exact.append((el, title))
-        elif titles_ellipsis_match(title, target):
-            ellipsis.append((el, title))
+        if titles_match(target, title, mode="exact"):
+            exact.append(TitleHit(el, title, "exact"))
+        elif allow_stem_exact and title.endswith(("…", "...")):
+            stem_only = title.rstrip("….").strip()
+            if stem_only and titles_match(target, stem_only, mode="exact"):
+                stem_exact.append(TitleHit(el, title, "stem_exact"))
+            elif titles_match(target, title, mode="ellipsis"):
+                ellipsis.append(TitleHit(el, title, "ellipsis"))
+        elif titles_match(target, title, mode="ellipsis"):
+            ellipsis.append(TitleHit(el, title, "ellipsis"))
     if target.endswith(("…", "...")):
-        ambiguous = len({el for el, _ in exact} | {el for el, _ in ellipsis}) > 1
+        ambiguous = len({h.element for h in (*exact, *stem_exact, *ellipsis)}) > 1
     else:
-        ambiguous = len(exact) > 1 or (not exact and len(ellipsis) > 1)
-    return exact, ellipsis, ambiguous
+        ambiguous = len(exact) > 1 or (not exact and len(stem_exact) + len(ellipsis) > 1)
+    return TitleMatch(tuple(exact), tuple(ellipsis), ambiguous, tuple(stem_exact))
 
 
 def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
@@ -300,47 +322,23 @@ def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
     pinned = False
     badge = None
 
-    for suffix in ("，已固定", ", Pinned"):
-        if text.endswith(suffix):
-            pinned = True
-            text = text[: -len(suffix)].rstrip()
-            break
+    def _strip_suffix(s: str, suffixes: tuple[str, ...]) -> tuple[str, bool]:
+        for suf in suffixes:
+            if s.endswith(suf):
+                return s[: -len(suf)].rstrip(), True
+        return s, False
 
-    m = _QUOTED_BADGE_ZH_RE.match(text)
-    if m:
-        title = m.group(1).strip()
-        badge = _BADGE_MAP[m.group(2)]
-    else:
-        m = _QUOTED_BADGE_EN_RE.match(text)
+    text, pinned = _strip_suffix(text, ("，已固定", ", Pinned"))
+    title = text
+    for rx in (_QUOTED_BADGE_ZH_RE, _QUOTED_BADGE_EN_RE, _PLAIN_BADGE_RE):
+        m = rx.match(text)
         if m:
-            title = m.group(1).strip()
-            badge = _BADGE_MAP[m.group(2)]
-        else:
-            m = _PLAIN_BADGE_RE.match(text)
-            if m:
-                title = m.group(1).strip()
-                badge = _BADGE_MAP[m.group(2)]
-            else:
-                title = text
-
-    if not pinned:
-        for suffix in ("，已固定", ", Pinned"):
-            if title.endswith(suffix):
-                pinned = True
-                title = title[: -len(suffix)].rstrip()
-                break
-
-    for suffix in (", On this Mac", "，在此 Mac 上"):
-        if title.endswith(suffix):
-            title = title[: -len(suffix)].rstrip()
+            title, badge = m.group(1).strip(), _BADGE_MAP[m.group(2)]
             break
-
-    return {
-        "raw": raw,
-        "title": title,
-        "pinned": pinned,
-        "badge": badge,
-    }
+    if not pinned:
+        title, pinned = _strip_suffix(title, ("，已固定", ", Pinned"))
+    title, _ = _strip_suffix(title, (", On this Mac", "，在此 Mac 上"))
+    return {"raw": raw, "title": title, "pinned": pinned, "badge": badge}
 
 
 def strip_search_time_suffix(raw: str) -> str:
@@ -457,6 +455,51 @@ def _find_baseline_cut(chunks: list[str], base: list[str]) -> int:
     return 0
 
 
+def _cut_after_raw_prompt(chunks: list[str], cut_idx: int, sent_text: str) -> list[str]:
+    """Advance past an echoed raw-mode user prompt bubble and strip a leading duplicate."""
+    if not sent_text:
+        return chunks[cut_idx:]
+    sent_lines = [ln.strip() for ln in sent_text.splitlines() if ln.strip()]
+    found = False
+    for idx in range(cut_idx, len(chunks)):
+        if chunks[idx].strip() == sent_text:
+            cut_idx = idx + 1
+            found = True
+            break
+    if not found and len(sent_lines) >= 2:
+        span = len(sent_lines)
+        for idx in range(cut_idx, len(chunks) - span + 1):
+            if [c.strip() for c in chunks[idx : idx + span]] == sent_lines:
+                cut_idx = idx + span
+                break
+    tail = chunks[cut_idx:]
+    if tail and tail[0].strip() == sent_text:
+        return tail[1:]
+    if sent_lines and len(tail) >= len(sent_lines):
+        if [c.strip() for c in tail[: len(sent_lines)]] == sent_lines:
+            return tail[len(sent_lines) :]
+    return tail
+
+
+def _find_turn_cut_idx(
+    chunks: list[str], base: list[str], *, start_marker: str, done_marker: str, raw_mode: bool
+) -> int:
+    last_start_idx = -1
+    if not raw_mode:
+        start_idxs = [i for i, ch in enumerate(chunks) if start_marker in ch]
+        echo_idxs = [i for i in start_idxs if "--- TASK ---" in chunks[i]]
+        last_start_idx = echo_idxs[0] if echo_idxs else (start_idxs[0] if start_idxs else -1)
+    cut_idx = (last_start_idx + 1) if last_start_idx != -1 else 0
+    if not raw_mode:
+        limit = last_start_idx if last_start_idx != -1 else len(chunks)
+        for idx in range(limit):
+            if any(m.group(0) != done_marker for m in _ANY_DONE_RE.finditer(chunks[idx])):
+                cut_idx = max(cut_idx, idx + 1)
+    if base and last_start_idx == -1:
+        cut_idx = max(cut_idx, _find_baseline_cut(chunks, base))
+    return cut_idx
+
+
 def _extract_raw_reply_from_chunks(
     current_chunks: list[str],
     baseline_chunks: list[str] | None,
@@ -468,73 +511,11 @@ def _extract_raw_reply_from_chunks(
 ) -> str:
     chunks = [c for c in current_chunks if c and c.strip()]
     base = [c for c in (baseline_chunks or []) if c and c.strip()]
-
-    last_start_idx = -1
-    if not raw_mode:
-        start_idxs = [idx for idx, ch in enumerate(chunks) if start_marker in ch]
-        echo_idxs = [idx for idx in start_idxs if "--- TASK ---" in chunks[idx]]
-        # The dispatched prompt echo always carries the "--- TASK ---" header. A reply
-        # that quotes the marker (audits do exactly that) does not, so it must not be
-        # mistaken for the turn boundary.
-        if echo_idxs:
-            last_start_idx = echo_idxs[0]
-        elif start_idxs:
-            last_start_idx = start_idxs[0]
-    cut_idx = (last_start_idx + 1) if last_start_idx != -1 else 0
-
-    if not raw_mode:
-        for idx, ch in enumerate(chunks):
-            for m in _ANY_DONE_RE.finditer(ch):
-                if m.group(0) == done_marker:
-                    continue
-                # Another task's real sentinel only marks a turn boundary when it precedes
-                # this task's start marker. After it, the text is our own reply quoting an
-                # id (audits do exactly that), and cutting there would truncate the reply.
-                if last_start_idx == -1 or idx < last_start_idx:
-                    cut_idx = max(cut_idx, idx + 1)
-
-    baseline_already_passed = (
-        bool(base)
-        and last_start_idx != -1
-        and base[-1] in chunks[:last_start_idx]
+    cut_idx = _find_turn_cut_idx(
+        chunks, base, start_marker=start_marker, done_marker=done_marker, raw_mode=raw_mode
     )
-    if base and not baseline_already_passed and last_start_idx == -1:
-        # When the echo was found, everything after it is this task's reply. Searching
-        # baseline anchors there used to cut the reply at any repeated heading (for
-        # example "## Summary") whose baseline copy had scrolled out of the AX tree.
-        cut_idx = max(cut_idx, _find_baseline_cut(chunks, base))
-
-    # Raw mode has no start marker. Search for the sent bubble only after the
-    # baseline: an identical prompt from an earlier turn must not become this turn's
-    # boundary, and a prompt that has not been answered yet is still cut off.
-    if raw_mode and sent_text:
-        sent_lines = [ln.strip() for ln in sent_text.splitlines() if ln.strip()]
-        found = False
-        for idx in range(cut_idx, len(chunks)):
-            if chunks[idx].strip() == sent_text:
-                cut_idx = idx + 1
-                found = True
-                break
-        if not found and len(sent_lines) >= 2:
-            span = len(sent_lines)
-            for idx in range(cut_idx, len(chunks) - span + 1):
-                if [c.strip() for c in chunks[idx : idx + span]] == sent_lines:
-                    cut_idx = idx + span
-                    break
-
-    tail_chunks = chunks[cut_idx:]
-
-    # In raw mode (no start sentinel), strip leading echoed user prompt bubble if present
-    if raw_mode and sent_text and tail_chunks:
-        if tail_chunks[0].strip() == sent_text:
-            tail_chunks = tail_chunks[1:]
-        else:
-            sent_lines = [ln.strip() for ln in sent_text.splitlines() if ln.strip()]
-            if sent_lines and len(tail_chunks) >= len(sent_lines):
-                if [c.strip() for c in tail_chunks[: len(sent_lines)]] == sent_lines:
-                    tail_chunks = tail_chunks[len(sent_lines) :]
-
-    return "\n".join(tail_chunks)
+    tail = _cut_after_raw_prompt(chunks, cut_idx, sent_text) if raw_mode else chunks[cut_idx:]
+    return "\n".join(tail)
 
 
 def _clean_reply_lines(

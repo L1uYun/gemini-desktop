@@ -1441,7 +1441,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
         self.pressed_els.append(el)
         return -25205
 
-    def _press_menubar_conversation(self, app_el: int, pid: int, target_title: str) -> str:  # type: ignore[override]
+    def _open_via_menubar(self, app_el: int, pid: int, target_title: str) -> str:  # type: ignore[override]
         self.menu_calls += 1
         if self.menu_ok:
             self.pressed = True
@@ -1449,7 +1449,7 @@ class _OpenStub(gd.gemini_ax.MacOSAXBridge):
             return "menubar"
         return ""
 
-    def _search_and_open_conversation(self, app_el: int, pid: int, win: int, target_title: str) -> str:  # type: ignore[override]
+    def _open_via_search(self, app_el: int, pid: int, win: int, target_title: str) -> str:  # type: ignore[override]
         self.search_calls += 1
         return self.search_result
 
@@ -1823,7 +1823,7 @@ class TestR5Regressions(_StateTestCase):
         full = "A very long conversation title that continues"
         bridge = _MenuStub(full)
         self.assertEqual(
-            bridge._press_menubar_conversation(1, 2, "A very long conversation title…"), "menubar"
+            bridge._open_via_menubar(1, 2, "A very long conversation title…"), "menubar"
         )
 
 
@@ -2168,7 +2168,7 @@ class TestR8Regressions(_StateTestCase):
             ["Very Long Project Audit Round 1", "Very Long Project Audit Round 2"]
         )
         self.assertEqual(
-            bridge._press_menubar_conversation(1, 2, "Very Long Project Audit…"), "ambiguous"
+            bridge._open_via_menubar(1, 2, "Very Long Project Audit…"), "ambiguous"
         )
         self.assertFalse(bridge.pressed)
 
@@ -2378,6 +2378,16 @@ class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
                 return desc
         return ""
 
+    def _pick_search_row(
+        self, roots: list[int], target_title: str, *, require_identifier: bool = True
+    ) -> tuple[int | None, bool]:
+        items = self._collect_search_candidates(roots, require_identifier=require_identifier)
+        match = gd.gemini_ax.classify_title_hits(items, target_title, allow_stem_exact=True)
+        hit = match.unique_hit
+        keep = hit.element if hit is not None else None
+        self._release_all(el for el, _ in items if el != keep)
+        return keep, match.ambiguous
+
 
 class TestR12Regressions(_StateTestCase):
     """Guards for the twelfth review: prefix-only dedupe must not block --create, badges
@@ -2458,7 +2468,7 @@ class TestR12Regressions(_StateTestCase):
             ["Weekly Review", "Weekly Review Alpha…", "Weekly Review Beta…"]
         )
         self.assertEqual(
-            bridge._press_menubar_conversation(1, 2, "Weekly Review"), "menubar"
+            bridge._open_via_menubar(1, 2, "Weekly Review"), "menubar"
         )
 
     def test_search_rows_with_date_suffixes_are_ambiguous(self) -> None:
@@ -2468,7 +2478,7 @@ class TestR12Regressions(_StateTestCase):
                 (2, "gemini_search_row_2", "Weekly Sync、昨天"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], "Weekly Sync")
+        hit, ambiguous = stub._pick_search_row([9], "Weekly Sync")
         self.assertIsNone(hit)
         self.assertTrue(ambiguous)
 
@@ -2510,7 +2520,7 @@ class TestR11Regressions(_StateTestCase):
     def test_chats_menu_exact_and_prefix_rows_are_ambiguous(self) -> None:
         target = "Same Title…"
         bridge = _MenuStub([target, "Same Title Extra"])
-        self.assertEqual(bridge._press_menubar_conversation(1, 2, target), "ambiguous")
+        self.assertEqual(bridge._open_via_menubar(1, 2, target), "ambiguous")
         self.assertFalse(bridge.pressed)
 
     def test_search_ambiguity_is_propagated_not_reported_as_not_found(self) -> None:
@@ -2526,7 +2536,7 @@ class TestR11Regressions(_StateTestCase):
                 (2, "gemini_search_row_2", "Same Title"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], "Same Title")
+        hit, ambiguous = stub._pick_search_row([9], "Same Title")
         self.assertIsNone(hit)
         self.assertTrue(ambiguous)
 
@@ -2614,7 +2624,7 @@ class TestR10Regressions(_StateTestCase):
 
     def test_chats_menu_duplicate_exact_titles_are_ambiguous(self) -> None:
         bridge = _MenuStub(["Same Title", "Same Title"])
-        self.assertEqual(bridge._press_menubar_conversation(1, 2, "Same Title"), "ambiguous")
+        self.assertEqual(bridge._open_via_menubar(1, 2, "Same Title"), "ambiguous")
         self.assertFalse(bridge.pressed)
 
     def test_badge_from_an_ambiguous_truncated_title_is_not_trusted(self) -> None:
@@ -2698,7 +2708,7 @@ class TestR10Regressions(_StateTestCase):
                 (2, "gemini_search_row_2", "Very Long Project Audit Round 2"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], target)
+        hit, ambiguous = stub._pick_search_row([9], target)
         self.assertIsNone(hit)
         self.assertTrue(ambiguous)
         self.assertEqual(sorted(stub.released), [1, 2])
@@ -2711,7 +2721,7 @@ class TestR10Regressions(_StateTestCase):
                 (2, "gemini_search_row_2", "Very Long Project Audit Round 1"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], target)
+        hit, ambiguous = stub._pick_search_row([9], target)
         self.assertEqual(hit, 2)
         self.assertFalse(ambiguous)
         self.assertEqual(stub.released, [])
@@ -2819,7 +2829,7 @@ class TestR13Regressions(_StateTestCase):
                 (2, "gemini_search_row_2", "方案审阅、上周"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], "方案审阅")
+        hit, ambiguous = stub._pick_search_row([9], "方案审阅")
         self.assertIsNone(hit)
         self.assertTrue(ambiguous)
 
@@ -2995,9 +3005,9 @@ class TestR14Regressions(_StateTestCase):
         bridge = _TaskModeAmbiguityStub(
             ["Long Project Audit Round 1", "Long Project Audit Round 2"]
         )
-        self.assertTrue(bridge._ellipsis_title_ambiguous(1, target))
+        self.assertTrue(bridge._is_ellipsis_ambiguous(1, 1, 2, target))
         single = _TaskModeAmbiguityStub(["Long Project Audit Round 1"])
-        self.assertFalse(single._ellipsis_title_ambiguous(1, target))
+        self.assertFalse(single._is_ellipsis_ambiguous(1, 1, 2, target))
 
 
 class _TruncatedProbeDriver(FakeAXDriver):
@@ -3069,7 +3079,7 @@ class TestR15Regressions(_StateTestCase):
                 (2, "gemini_search_row_2", "Project Alpha Review…"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], "Project Alpha Review")
+        hit, ambiguous = stub._pick_search_row([9], "Project Alpha Review")
         self.assertEqual(hit, 1)
         self.assertFalse(ambiguous)
         self.assertEqual(stub.released, [2])
@@ -3081,11 +3091,11 @@ class TestR15Regressions(_StateTestCase):
                 (2, "", "Audit"),
             ]
         )
-        hit, ambiguous = stub._unique_search_row([9], "Audit", require_identifier=False)
+        hit, ambiguous = stub._pick_search_row([9], "Audit", require_identifier=False)
         self.assertIsNone(hit)
         self.assertTrue(ambiguous)
         single = _SearchRowStub([(3, "", "Audit")])
-        hit, ambiguous = single._unique_search_row([9], "Audit", require_identifier=False)
+        hit, ambiguous = single._pick_search_row([9], "Audit", require_identifier=False)
         self.assertEqual(hit, 3)
         self.assertFalse(ambiguous)
 
@@ -3216,7 +3226,7 @@ class TestR16Regressions(_StateTestCase):
 
     def test_unrelated_text_field_is_never_used_for_search(self) -> None:
         stub = _NoSearchUiStub()
-        result = stub._search_and_open_conversation(1, 2, 3, "Target Chat")
+        result = stub._open_via_search(1, 2, 3, "Target Chat")
         self.assertEqual(result, "")
         self.assertFalse(stub.performed)
 
@@ -3332,17 +3342,17 @@ class TestR17Regressions(_StateTestCase):
 
     def test_english_search_suffix_matches_the_title(self) -> None:
         stub = _SearchRowStub([(1, "gemini_search_row_1", "Weekly Sync, Yesterday")])
-        hit, ambiguous = stub._unique_search_row([9], "Weekly Sync")
+        hit, ambiguous = stub._pick_search_row([9], "Weekly Sync")
         self.assertEqual(hit, 1)
         self.assertFalse(ambiguous)
         stub2 = _SearchRowStub([(1, "gemini_search_row_1", "R3 Review、11月28日")])
-        hit, ambiguous = stub2._unique_search_row([9], "R3 Review")
+        hit, ambiguous = stub2._pick_search_row([9], "R3 Review")
         self.assertEqual(hit, 1)
         self.assertFalse(ambiguous)
 
     def test_menu_action_items_are_not_conversations(self) -> None:
         bridge = _MenuStub(["搜索", "Target"])
-        self.assertEqual(bridge._press_menubar_conversation(1, 2, "搜索"), "")
+        self.assertEqual(bridge._open_via_menubar(1, 2, "搜索"), "")
         self.assertFalse(bridge.pressed)
 
     def test_text_only_echo_never_leaks_the_user_prompt(self) -> None:
@@ -3465,6 +3475,15 @@ class TestR18Regressions(_StateTestCase):
             {"title": "Recent A", "pinned": False, "badge": None},
             {"title": "Recent B", "pinned": False, "badge": None},
         ]
+        client = self._client(drv)
+        self.assertEqual(client._recent_chat_titles(drv, 1, limit=2), ["Recent A", "Recent B"])
+
+    def test_recent_probe_uses_chats_menu_when_every_sidebar_row_is_pinned(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = [
+            {"title": f"Pinned {i}", "pinned": True, "badge": None} for i in range(12)
+        ]
+        drv.menubar_titles = ["Recent A", "Recent B"]
         client = self._client(drv)
         self.assertEqual(client._recent_chat_titles(drv, 1, limit=2), ["Recent A", "Recent B"])
 
@@ -3600,16 +3619,14 @@ class TestR22Architecture(unittest.TestCase):
 
     def test_classify_title_hits_keeps_exact_and_prefix_rules(self) -> None:
         classify = gd.gemini_ax.classify_title_hits
-        exact, ellipsis, ambiguous = classify(
-            [(1, "Weekly Review"), (2, "Weekly Rev…")], "Weekly Review"
-        )
-        self.assertEqual([el for el, _ in exact], [1])
-        self.assertEqual([el for el, _ in ellipsis], [2])
-        self.assertFalse(ambiguous, "a unique exact row wins over a longer chat's prefix")
+        m = classify([(1, "Weekly Review"), (2, "Weekly Rev…")], "Weekly Review")
+        self.assertEqual([h.element for h in m.exact], [1])
+        self.assertEqual([h.element for h in m.ellipsis], [2])
+        self.assertFalse(m.ambiguous, "a unique exact row wins over a longer chat's prefix")
         truncated = "A very long conversation title…"
-        exact, _, ambiguous = classify([(1, truncated), (2, truncated)], truncated)
-        self.assertEqual(len(exact), 2)
-        self.assertTrue(ambiguous, "two rows with the same truncated label are ambiguous")
+        m2 = classify([(1, truncated), (2, truncated)], truncated)
+        self.assertEqual(len(m2.exact), 2)
+        self.assertTrue(m2.ambiguous, "two rows with the same truncated label are ambiguous")
 
     def test_iso_age_seconds_returns_none_for_malformed_values(self) -> None:
         self.assertIsNone(gd.iso_age_seconds("not-a-time"))
@@ -3675,8 +3692,8 @@ class TestR29Architecture(_StateTestCase):
         self.assertIs(gd.build_framed_prompt, gp.build_framed_prompt)
         self.assertIs(gemini_ax.classify_title_hits, gp.classify_title_hits)
         self.assertIs(gemini_ax.titles_match, gp.titles_match)
-        self.assertEqual(gp.preferred_ellipsis_stem("short…", "A very long title…"), "A very long title")
-        self.assertEqual(gp.preferred_ellipsis_stem("short…", "plain title"), "")
+        self.assertEqual(gp.ellipsis_stem("short…", "A very long title…"), "A very long title")
+        self.assertEqual(gp.ellipsis_stem("short…", "plain title"), "")
         self.assertEqual(gp.strip_search_time_suffix("Weekly Sync、今天"), "Weekly Sync")
         self.assertEqual(gp.strip_search_time_suffix("A、B、C"), "A、B、C")
 
@@ -3822,6 +3839,20 @@ class TestR29RenameRegressions(unittest.TestCase):
         self.assertTrue(bridge._submit_rename_dialog(1, 2, "New Title"))
         self.assertIn((21, "AXValue", "cf:New Title"), set_calls)
         self.assertEqual(pressed, [22])
+
+    def test_submit_rename_dialog_stops_at_an_editor_without_confirm(self) -> None:
+        bridge = self._bridge()
+        bridge._rename_dialog_containers = lambda _app, _win: [3, 4]  # type: ignore[method-assign]
+        visited: list[int] = []
+
+        def fake_fill(container: int, _new_title: str) -> bool:
+            visited.append(container)
+            return False
+
+        bridge._fill_and_confirm_rename = fake_fill  # type: ignore[method-assign]
+        with patch("time.sleep"), patch("time.monotonic", side_effect=[0.0, 0.1, 2.0]):
+            self.assertFalse(bridge._submit_rename_dialog(1, 2, "New Title"))
+        self.assertEqual(visited, [3], "must not try another container's confirm button")
 
     def test_rename_conversation_noop_and_orchestration(self) -> None:
         bridge = self._bridge()
