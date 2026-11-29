@@ -1518,6 +1518,77 @@ class GeminiDesktopClient:
             "stderr": proc.stderr,
         }
 
+    def _attach_workspace_for_existing(
+        self,
+        drv: Any,
+        pid: int,
+        ws_path: str,
+        *,
+        workspace_required: bool,
+    ) -> None:
+        """Attach a workspace to an existing chat without removing its current folders."""
+        if drv.is_hidden(pid):
+            msg = "Gemini 处于隐藏状态，无法附加工作区；请先让 Gemini 窗口出现再重试"
+            if workspace_required:
+                raise GeminiCLIError("workspace_attach_failed", msg)
+            print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
+            return
+        ok_ws, ws_reason = drv.attach_workspace_folder(
+            pid, ws_path, allow_default_removal=False
+        )
+        if not ok_ws:
+            msg = f"Workspace '{ws_path}' not attached: {ws_reason}"
+            if workspace_required:
+                raise GeminiCLIError("workspace_attach_failed", msg)
+            print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
+            return
+        if ws_reason == "attached_unverified":
+            print(
+                f"gemini-desktop: warning: workspace '{ws_path}' attach "
+                "could not be verified from the UI; continuing",
+                file=sys.stderr,
+            )
+
+    def _validate_dispatch_inputs(
+        self,
+        chat_title: str,
+        message: str,
+        *,
+        task_id: str | None,
+        reply_mode: str,
+        workspace: str | None,
+        max_message_bytes: int,
+        max_message_lines: int,
+    ) -> tuple[str, str, str, str | None]:
+        """Validate and resolve the dispatch inputs; returns requested/current title, tid, ws."""
+        if not chat_title or not chat_title.strip():
+            raise GeminiCLIError("invalid_chat", "Chat title cannot be empty.")
+        requested_title = chat_title.strip()
+        chat_title = self.resolve_chat_title(requested_title)
+        if not chat_title:
+            raise GeminiCLIError("invalid_chat", "Chat title cannot be empty.")
+        if not message or not message.strip() or "\x00" in message:
+            raise GeminiCLIError("invalid_message", "Message must be non-empty UTF-8 text without NUL bytes.")
+        if len(message.encode("utf-8")) > max_message_bytes or len(message.splitlines()) > max_message_lines:
+            raise GeminiCLIError(
+                "message_limit_exceeded",
+                f"Message exceeds limit ({max_message_bytes} bytes / {max_message_lines} lines).",
+            )
+        if reply_mode not in ("auto", "outbox", "ax"):
+            raise GeminiCLIError("invalid_reply_mode", f"Unsupported reply mode: {reply_mode}")
+        tid = task_id or make_task_id()
+        if not TASK_ID_RE.fullmatch(tid):
+            raise GeminiCLIError("invalid_task_id", f"Invalid task ID: {tid}")
+        if self.task_file(tid).exists():
+            raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
+        ws_path_eff: str | None = None
+        if workspace:
+            p = Path(workspace).expanduser().resolve()
+            if not p.is_dir():
+                raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
+            ws_path_eff = str(p)
+        return requested_title, chat_title, tid, ws_path_eff
+
     def dispatch_task(
         self,
         chat_title: str,
@@ -1538,34 +1609,15 @@ class GeminiDesktopClient:
         max_message_lines: int = DEFAULT_MAX_MESSAGE_LINES,
     ) -> dict[str, Any]:
         self.setup()
-        if not chat_title or not chat_title.strip():
-            raise GeminiCLIError("invalid_chat", "Chat title cannot be empty.")
-        requested_title = chat_title.strip()
-        chat_title = self.resolve_chat_title(requested_title)
-        if not chat_title:
-            raise GeminiCLIError("invalid_chat", "Chat title cannot be empty.")
-        if not message or not message.strip() or "\x00" in message:
-            raise GeminiCLIError("invalid_message", "Message must be non-empty UTF-8 text without NUL bytes.")
-        if len(message.encode("utf-8")) > max_message_bytes or len(message.splitlines()) > max_message_lines:
-            raise GeminiCLIError(
-                "message_limit_exceeded",
-                f"Message exceeds limit ({max_message_bytes} bytes / {max_message_lines} lines).",
-            )
-        if reply_mode not in ("auto", "outbox", "ax"):
-            raise GeminiCLIError("invalid_reply_mode", f"Unsupported reply mode: {reply_mode}")
-
-        tid = task_id or make_task_id()
-        if not TASK_ID_RE.fullmatch(tid):
-            raise GeminiCLIError("invalid_task_id", f"Invalid task ID: {tid}")
-        if self.task_file(tid).exists():
-            raise GeminiCLIError("duplicate_task_id", f"Task ID already exists: {tid}")
-
-        ws_path_eff: str | None = None
-        if workspace:
-            p = Path(workspace).expanduser().resolve()
-            if not p.is_dir():
-                raise GeminiCLIError("workspace_not_found", f"Workspace directory does not exist: {p}")
-            ws_path_eff = str(p)
+        requested_title, chat_title, tid, ws_path_eff = self._validate_dispatch_inputs(
+            chat_title,
+            message,
+            task_id=task_id,
+            reply_mode=reply_mode,
+            workspace=workspace,
+            max_message_bytes=max_message_bytes,
+            max_message_lines=max_message_lines,
+        )
         self._align_default_model(requested_title)
         # Hold the per-task lock across submit and the record write. Checking existence
         # and writing the record in separate lock blocks let two racers with the same
@@ -1759,29 +1811,10 @@ class GeminiDesktopClient:
                                 )
                         else:
                             just_created = False
-                            if ws_path_eff and not fresh_chat and drv.is_hidden(pid):
-                                msg = (
-                                    "Gemini 处于隐藏状态，无法附加工作区；"
-                                    "请先让 Gemini 窗口出现再重试"
+                            if ws_path_eff and not fresh_chat:
+                                self._attach_workspace_for_existing(
+                                    drv, pid, ws_path_eff, workspace_required=workspace_required
                                 )
-                                if workspace_required:
-                                    raise GeminiCLIError("workspace_attach_failed", msg)
-                                print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
-                            elif ws_path_eff and not fresh_chat:
-                                ok_ws, ws_reason = drv.attach_workspace_folder(
-                                    pid, ws_path_eff, allow_default_removal=fresh_chat
-                                )
-                                if not ok_ws:
-                                    msg = f"Workspace '{ws_path_eff}' not attached: {ws_reason}"
-                                    if workspace_required:
-                                        raise GeminiCLIError("workspace_attach_failed", msg)
-                                    print(f"gemini-desktop: warning: {msg}; continuing without it", file=sys.stderr)
-                                elif ws_reason == "attached_unverified":
-                                    print(
-                                        f"gemini-desktop: warning: workspace '{ws_path_eff}' attach "
-                                        "could not be verified from the UI; continuing",
-                                        file=sys.stderr,
-                                    )
                             outbox_path = self.outbox_file(tid)
                             prompt_to_send = (
                                 message
