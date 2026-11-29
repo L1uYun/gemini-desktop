@@ -426,6 +426,10 @@ def extract_gemini_reply(
     # while explaining or testing it; treating those as later turns truncates the whole reply.
     any_done_re = re.compile(r"\[\[(?:GEMINI_CLI|T3_BRIDGE)_DONE:(\d{8}-\d{6}-[^\]]+)\]\]")
 
+    # write_prompt_and_submit normalizes CRLF to LF before injecting, so the echoed
+    # bubble is LF; compare against the same form or the prompt is never stripped.
+    sent_text = sent_message.replace("\r\n", "\n").replace("\r", "\n").strip() if sent_message else ""
+
     if current_chunks is not None:
         chunks = [c for c in current_chunks if c and c.strip()]
         base = [c for c in (baseline_chunks or []) if c and c.strip()]
@@ -500,8 +504,8 @@ def extract_gemini_reply(
         # Raw mode has no start marker. Search for the sent bubble only after the
         # baseline: an identical prompt from an earlier turn must not become this turn's
         # boundary, and a prompt that has not been answered yet is still cut off.
-        if raw_mode and sent_message:
-            sent_norm = sent_message.strip()
+        if raw_mode and sent_text:
+            sent_norm = sent_text
             sent_lines = [ln.strip() for ln in sent_norm.splitlines() if ln.strip()]
             if sent_norm:
                 found = False
@@ -520,8 +524,8 @@ def extract_gemini_reply(
         tail_chunks = chunks[cut_idx:]
 
         # In raw mode (no start sentinel), strip leading echoed user prompt bubble if present
-        if raw_mode and sent_message and tail_chunks:
-            sent_norm = sent_message.strip()
+        if raw_mode and sent_text and tail_chunks:
+            sent_norm = sent_text
             if tail_chunks[0].strip() == sent_norm:
                 tail_chunks = tail_chunks[1:]
             else:
@@ -548,8 +552,8 @@ def extract_gemini_reply(
             raw_reply = after
         elif baseline_text and raw_reply.startswith(baseline_text):
             raw_reply = raw_reply[len(baseline_text) :]
-        if raw_mode and sent_message:
-            sent_norm = sent_message.strip()
+        if raw_mode and sent_text:
+            sent_norm = sent_text
             if raw_reply.strip().startswith(sent_norm):
                 raw_reply = raw_reply.strip()[len(sent_norm) :].lstrip()
 
@@ -1323,7 +1327,7 @@ class GeminiDesktopClient:
 
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
         """Open the first candidate title that actually resolves to the active window."""
-        ok, actual, reason, _ = self._open_task_chat(drv, pid, titles, "", ())
+        ok, actual, reason, _ = self._open_task_chat(drv, pid, titles, "", [])
         return ok, actual, reason
 
     def _open_task_chat(
@@ -1883,7 +1887,6 @@ class GeminiDesktopClient:
         else:
             # raw + very short prompt: no marker exists; title matching is the only check.
             task_marker = ""
-        now_mono = time.monotonic()
 
         if record.get("status") == "completed" and record.get("reply") is not None:
             return record
@@ -2117,14 +2120,15 @@ class GeminiDesktopClient:
                 # row first so we don't burn 15s+ per stale title on full sidebar/search scans.
                 tried_recent = False
 
-                probe_markers = [tid]
-                sent_collapsed = " ".join(str(record.get("sentMessage") or "").split())
-                if len(sent_collapsed) >= 24:
-                    probe_markers.append(sent_collapsed[:120])
+                # Use the same marker rule as _open_task_chat: a raw prompt has no
+                # taskId in its bubble, so a short raw prompt cannot verify any chat.
+                probe_markers = [task_marker] if task_marker else []
 
                 def _probe_recent_titles() -> None:
                     nonlocal tried_recent, ok_open, open_reason, probe, candidates
                     tried_recent = True
+                    if not probe_markers:
+                        return
                     for recent in self._recent_chat_titles(drv, pid, limit=5):
                         if _title_is_candidate(recent):
                             continue

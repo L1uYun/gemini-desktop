@@ -1848,27 +1848,11 @@ class MacOSAXBridge:
                         if fast_result == "ambiguous":
                             return False, "ambiguous_title"
                         if fast_result in ("sidebar", "sidebar_ellipsis"):
+                            # Deep=True only scans beyond row 80 when the fast window
+                            # misses. Scanning the rest after every successful fast hit
+                            # cost ~15s per open on a 700-row account and switched the
+                            # window before reporting ambiguity.
                             method = fast_result
-                            if deep:
-                                # The last addressing attempt must not pick one of two chats
-                                # that share a label just because the duplicate sits below the
-                                # fast 80-row window. A truncated fast hit counts as a label
-                                # match too: its full title verified, but an identical
-                                # truncated row below is still indistinguishable.
-                                rest_btns = self._iter_sidebar_buttons(
-                                    outline, max_items=None, start_row=80
-                                )
-                                try:
-                                    probe = _try_press_in_batch(rest_btns, press=False)
-                                finally:
-                                    for btn, _ in rest_btns:
-                                        self.cf.CFRelease(btn)
-                                if probe and (
-                                    target.endswith(("…", "..."))
-                                    or fast_result == "sidebar_ellipsis"
-                                    or probe in ("match_exact", "match_exact_multi")
-                                ):
-                                    return False, "ambiguous_title"
 
                         if deep and not method:
                             # The first 80 raw rows were just checked; resume after them instead

@@ -3734,15 +3734,6 @@ class TestR18Regressions(unittest.TestCase):
         self.assertTrue(drv.submitted)
         self.assertEqual(record["status"], "in_flight")
 
-    def test_duplicate_below_the_fast_sidebar_window_is_ambiguous(self) -> None:
-        rows = ["Target Chat"] + [f"Filler {i}" for i in range(79)] + ["Target Chat"]
-        bridge = _PagedOpenStub(
-            has_sidebar=True, rows=rows, menu_ok=False, after_title="Target Chat"
-        )
-        ok, reason = bridge.open_conversation(1, "Target Chat", deep=True)
-        self.assertFalse(ok)
-        self.assertEqual(reason, "ambiguous_title")
-
     def test_raw_reply_cuts_at_the_new_user_bubble(self) -> None:
         has, reply = gd.extract_gemini_reply(
             "",
@@ -3824,13 +3815,94 @@ class TestR19Regressions(unittest.TestCase):
         self.assertFalse(has)
         self.assertEqual(reply, "New answer")
 
-    def test_truncated_hit_is_ambiguous_with_a_matching_row_below_the_window(self) -> None:
-        truncated = "Project Alpha Review…"
-        full = "Project Alpha Review 2026"
-        rows = [truncated] + [f"Filler {i}" for i in range(79)] + [truncated]
-        bridge = _PagedOpenStub(
-            has_sidebar=True, rows=rows, menu_ok=False, after_title=full
+
+class TestR21Regressions(unittest.TestCase):
+    """Guards for the twenty-first review: short raw prompts cannot verify a recent
+    chat by taskId, CRLF prompts are stripped from the echoed bubble, and a fast
+    sidebar hit must not trigger a full sidebar rescan."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_short_raw_prompt_probe_does_not_adopt_a_stranger(self) -> None:
+        drv = FakeAXDriver()
+        drv.active_title = "Unrelated Chat"
+        drv.conversations = [{"title": "Unrelated Chat", "pinned": False, "badge": None}]
+        drv.poll_states["Unrelated Chat"] = [
+            {
+                "has_window": True,
+                "window_title": "Unrelated Chat",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": ["this body mentions test and ping"],
+                "text": "this body mentions test and ping",
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        client.setup()
+        tid = "test"
+        now = datetime.now(timezone.utc).isoformat()
+        rec = {
+            "schemaVersion": 1,
+            "taskId": tid,
+            "chat": "Quick",
+            "requestedChat": "Quick",
+            "titleConfirmed": False,
+            "status": "in_flight",
+            "replyMode": "ax",
+            "rawMode": True,
+            "sentMessage": "ping",
+            "outboxPath": str(client.outbox_file(tid)),
+            "baselineTextLen": 0,
+            "baselineChunks": [],
+            "createdAt": now,
+            "updatedAt": now,
+            "completedAt": None,
+            "channel": None,
+            "reply": None,
+        }
+        gd.atomic_write_json(client.task_file(tid), rec)
+        out = client.check_task_once(rec, grace_seconds=0.0)
+        self.assertEqual(out["chat"], "Quick")
+        self.assertEqual(out.get("lastLookupError"), "conversation_not_found")
+        self.assertEqual(client.aliases(), {}, "a raw taskId substring must not map a stranger")
+
+    def test_crlf_raw_prompt_is_stripped_from_the_echo(self) -> None:
+        has, reply = gd.extract_gemini_reply(
+            "",
+            "20261129-230000-r21crlf",
+            baseline_chunks=[],
+            current_chunks=["Line 1\nLine 2"],
+            raw_mode=True,
+            sent_message="Line 1\r\nLine 2\r\n",
         )
-        ok, reason = bridge.open_conversation(1, full, deep=True)
-        self.assertFalse(ok)
-        self.assertEqual(reason, "ambiguous_title")
+        self.assertFalse(has)
+        self.assertEqual(reply, "", "the user's CRLF prompt must not be returned as the reply")
+
+    def test_fast_sidebar_hit_does_not_rescan_the_full_sidebar(self) -> None:
+        class CountingOpenStub(_OpenStub):
+            def __init__(self, **kwargs) -> None:
+                super().__init__(**kwargs)
+                self.scans: list[tuple[int, int | None, int | None]] = []
+
+            def _iter_sidebar_buttons(self, outline, *, max_items=None, start_row=0, max_rows=None):
+                self.scans.append((start_row, max_items, max_rows))
+                return super()._iter_sidebar_buttons(
+                    outline, max_items=max_items, start_row=start_row, max_rows=max_rows
+                )
+
+        bridge = CountingOpenStub(
+            has_sidebar=True, rows=["Target Chat"], menu_ok=False, after_title="Target Chat"
+        )
+        ok, method = bridge.open_conversation(1, "Target Chat", deep=True)
+        self.assertTrue(ok)
+        self.assertEqual(method, "sidebar")
+        self.assertEqual(len(bridge.scans), 1, "a fast hit must not walk rows beyond 80")
+        self.assertEqual(bridge.scans[0][0], 0)
