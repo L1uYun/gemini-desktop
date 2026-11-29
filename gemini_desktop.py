@@ -1461,6 +1461,32 @@ class GeminiDesktopClient:
         except OSError:
             pass
 
+    def _attach_completed_outputs(
+        self,
+        result: dict[str, Any],
+        *,
+        out_path: str | None,
+        on_done_cmd: str | None,
+    ) -> None:
+        """Write --out and run --on-done for a completed result, in either poll path."""
+        if out_path:
+            raw_out = Path(out_path).expanduser()
+            # Check the parent before resolve(): resolving first turns a symlinked
+            # directory into its target, which silently defeats the no-symlink policy.
+            no_symlink(raw_out.parent)
+            out_p = raw_out.parent.resolve() / raw_out.name
+            atomic_write_bytes(
+                out_p, ((result.get("reply") or "") + "\n").encode("utf-8"), mode=0o644
+            )
+            result["outFile"] = str(out_p)
+        if on_done_cmd:
+            result["onDone"] = self._run_on_done(on_done_cmd, result)
+            if result["onDone"]["exitCode"] != 0:
+                print(
+                    f"gemini-desktop: warning: --on-done exited {result['onDone']['exitCode']}",
+                    file=sys.stderr,
+                )
+
     def _run_on_done(self, cmd: str, result: dict[str, Any]) -> dict[str, Any]:
         env = os.environ.copy()
         env["GEMINI_TASK_ID"] = str(result.get("taskId") or "")
@@ -1875,6 +1901,20 @@ class GeminiDesktopClient:
             record.update(merged)
             return record
 
+        def _reset_clocks(status: str = "in_flight") -> dict[str, Any]:
+            # A one-shot poll is a fresh process: stale clocks on disk would let the next
+            # check skip a grace/stability window it never waited for.
+            return _persist(
+                {
+                    "status": status,
+                    "idleSince": None,
+                    "stableSince": None,
+                    "stableCount": 0,
+                    "lastReplyHash": None,
+                    "updatedAt": now_iso(),
+                }
+            )
+
         def _clear_stale_attention() -> None:
             # After the user confirms a card, the record still says needs_attention until a
             # check actually observes the chat again. Clearing it here lets `poll --wait`
@@ -2009,16 +2049,7 @@ class GeminiDesktopClient:
             if value == "needs_attention":
                 # Clear the completion clocks as well: after the user answers the card, a stale
                 # stability window from before the pause could complete the task immediately.
-                return _persist(
-                    {
-                        "status": "needs_attention",
-                        "idleSince": None,
-                        "stableSince": None,
-                        "stableCount": 0,
-                        "lastReplyHash": None,
-                        "updatedAt": now_iso(),
-                    }
-                )
+                return _reset_clocks("needs_attention")
             if value == "in_progress":
                 # Clear the persisted clocks as well: a one-shot poll runs in a fresh process,
                 # so a stale idleSince/stableSince left on disk would let the next check skip a
@@ -2029,16 +2060,7 @@ class GeminiDesktopClient:
                     or record.get("stableSince")
                     or record.get("lastReplyHash")
                 ):
-                    _persist(
-                        {
-                            "status": "in_flight",
-                            "idleSince": None,
-                            "stableSince": None,
-                            "stableCount": 0,
-                            "lastReplyHash": None,
-                            "updatedAt": now_iso(),
-                        }
-                    )
+                    _reset_clocks()
                 return record
             return None
 
@@ -2367,21 +2389,9 @@ class GeminiDesktopClient:
                 "durationMs": duration_ms,
                 "reply": rec.get("reply") or "",
             }
-            if out_path:
-                raw_out = Path(out_path).expanduser()
-                # Check the parent before resolve(): resolving first turns a symlinked
-                # directory into its target, which silently defeats the no-symlink policy.
-                no_symlink(raw_out.parent)
-                out_p = raw_out.parent.resolve() / raw_out.name
-                atomic_write_bytes(out_p, (result["reply"] + "\n").encode("utf-8"), mode=0o644)
-                result["outFile"] = str(out_p)
-            if on_done_cmd:
-                result["onDone"] = self._run_on_done(on_done_cmd, result)
-                if result["onDone"]["exitCode"] != 0:
-                    print(
-                        f"gemini-desktop: warning: --on-done exited {result['onDone']['exitCode']}",
-                        file=sys.stderr,
-                    )
+            self._attach_completed_outputs(
+                result, out_path=out_path, on_done_cmd=on_done_cmd
+            )
             return EXIT_OK, result
 
         while True:
@@ -2795,21 +2805,8 @@ def cmd_poll(client: GeminiDesktopClient, args: argparse.Namespace) -> int:
     if status != "completed" and rec.get("lastLookupError"):
         res["lastLookupError"] = rec.get("lastLookupError")
         res["lastSeenTitles"] = rec.get("lastSeenTitles") or []
-    if status == "completed" and args.out:
-        raw_out = Path(args.out).expanduser()
-        # Same rule as the --wait path: check the parent before resolve(), or a symlinked
-        # directory is resolved away and the no-symlink policy never sees it.
-        no_symlink(raw_out.parent)
-        out_p = raw_out.parent.resolve() / raw_out.name
-        atomic_write_bytes(out_p, ((rec.get("reply") or "") + "\n").encode("utf-8"), mode=0o644)
-        res["outFile"] = str(out_p)
-    if status == "completed" and args.on_done:
-        res["onDone"] = client._run_on_done(args.on_done, res)
-        if res["onDone"]["exitCode"] != 0:
-            print(
-                f"gemini-desktop: warning: --on-done exited {res['onDone']['exitCode']}",
-                file=sys.stderr,
-            )
+    if status == "completed":
+        client._attach_completed_outputs(res, out_path=args.out, on_done_cmd=args.on_done)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif status == "completed":

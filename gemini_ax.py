@@ -1346,30 +1346,47 @@ class MacOSAXBridge:
         finally:
             self.cf.CFRelease(mb)
 
+    def _find_in_windows(
+        self,
+        app_el: int,
+        predicate: Callable[[int, str], bool],
+        *,
+        max_nodes: int | None = None,
+    ) -> int | None:
+        """Find the first matching element across the app's windows; caller releases it."""
+        wins_ref = self._copy_attr(app_el, "AXWindows")
+        if not wins_ref:
+            return None
+        try:
+            if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
+                return None
+            for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
+                w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
+                found = self._find_element(
+                    w,
+                    predicate,
+                    skip_outline=False,
+                    max_depth=10,
+                    max_nodes=max_nodes,
+                )
+                if found is not None:
+                    return found
+            return None
+        finally:
+            self.cf.CFRelease(wins_ref)
+
     def _search_and_open_conversation(self, app_el: int, pid: int, win_el: int, target_title: str) -> str:
         """Return "search" when the overlay switched chats, "ambiguous" when the visible
         results cannot identify one chat, and "" when the route did not apply."""
         def _find_search_field() -> int | None:
-            wins_ref = self._copy_attr(app_el, "AXWindows")
-            if wins_ref:
-                try:
-                    if self.cf.CFGetTypeID(wins_ref) == self.cf.CFArrayGetTypeID():
-                        for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                            w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                            f = self._find_element(
-                                w,
-                                lambda el, r: r in ("AXTextField", "AXSearchField") and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
-                                skip_outline=False,
-                                max_depth=10,
-                            )
-                            if f is not None:
-                                return f
-                finally:
-                    self.cf.CFRelease(wins_ref)
             # Never fall back to an arbitrary text field: when the overlay is not open,
             # the main window can contain an inline rename editor or a card input, and
             # writing the query there corrupts unrelated UI state.
-            return None
+            return self._find_in_windows(
+                app_el,
+                lambda el, r: r in ("AXTextField", "AXSearchField")
+                and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
+            )
 
         field = _find_search_field()
         if field is None:
@@ -1401,55 +1418,31 @@ class MacOSAXBridge:
             return ""
 
         def _search_ui_present() -> bool:
-            wins_ref = self._copy_attr(app_el, "AXWindows")
-            if not wins_ref:
+            field_el = self._find_in_windows(
+                app_el,
+                lambda el, r: r in ("AXTextField", "AXSearchField")
+                and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
+                max_nodes=600,
+            )
+            if field_el is None:
                 return False
-            try:
-                if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
-                    return False
-                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                    f = self._find_element(
-                        w,
-                        lambda el, r: r in ("AXTextField", "AXSearchField")
-                        and self._get_str(el, "AXIdentifier") == "gemini_search_text_field",
-                        skip_outline=False,
-                        max_depth=10,
-                        max_nodes=600,
-                    )
-                    if f is not None:
-                        self.cf.CFRelease(f)
-                        return True
-                return False
-            finally:
-                self.cf.CFRelease(wins_ref)
+            self.cf.CFRelease(field_el)
+            return True
 
         def _press_search_close_button() -> bool:
-            wins_ref = self._copy_attr(app_el, "AXWindows")
-            if not wins_ref:
+            btn = self._find_in_windows(
+                app_el,
+                lambda el, r: r == "AXButton"
+                and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
+                max_nodes=600,
+            )
+            if btn is None:
                 return False
             try:
-                if self.cf.CFGetTypeID(wins_ref) != self.cf.CFArrayGetTypeID():
-                    return False
-                for i in range(int(self.cf.CFArrayGetCount(wins_ref))):
-                    w = int(self.cf.CFArrayGetValueAtIndex(wins_ref, i))
-                    btn = self._find_element(
-                        w,
-                        lambda el, r: r == "AXButton"
-                        and self._get_str(el, "AXIdentifier") == "gemini_search_close_button",
-                        skip_outline=False,
-                        max_depth=10,
-                        max_nodes=600,
-                    )
-                    if btn is not None:
-                        try:
-                            self.perform_action(btn, "AXPress")
-                        finally:
-                            self.cf.CFRelease(btn)
-                        return True
-                return False
+                self.perform_action(btn, "AXPress")
             finally:
-                self.cf.CFRelease(wins_ref)
+                self.cf.CFRelease(btn)
+            return True
 
         def _close_search() -> bool:
             """Dismiss the search overlay and verify it is gone; never leave the user in it."""
