@@ -1905,6 +1905,54 @@ class GeminiDesktopClient:
             observed_rows.clear()
         return observed_rows, seen_titles, sidebar_titles, sidebar_ok, current_win_title
 
+    def _wait_idle_grace(
+        self,
+        record: dict[str, Any],
+        effective_grace: float,
+        persist: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> bool:
+        """Start/repair/check the persisted idle clock; True means the caller should wait."""
+        idle_wall = record.get("idleSince")
+        needs_attention_now = record.get("status") == "needs_attention"
+        if effective_grace > 0 and not idle_wall and not needs_attention_now:
+            persist({"idleSince": now_iso(), "updatedAt": now_iso()})
+            return True
+        if idle_wall and effective_grace > 0 and not needs_attention_now:
+            elapsed = iso_age_seconds(idle_wall)
+            if elapsed is None or elapsed < 0:
+                # A corrupt timestamp parses as elapsed 0 forever, and a backwards wall-clock
+                # jump makes it negative forever; either way rewrite it so grace can elapse.
+                persist({"idleSince": now_iso(), "updatedAt": now_iso()})
+                return True
+            if elapsed < effective_grace:
+                return True
+        return False
+
+    @staticmethod
+    def _resolve_task_badge(
+        observed_rows: list[tuple[str, Any]], own_titles: list[str]
+    ) -> str | None:
+        """The badge of the single row that provably belongs to this task, if any.
+
+        A row matched only through an alias of a reused logical name belongs to another
+        chat. A truncated prefix is accepted only when it is an ellipsized form of one of
+        this task's own titles.
+        """
+        rows = [
+            (t, b)
+            for t, b in observed_rows
+            if t and any(gemini_ax.titles_match(c, t) for c in own_titles)
+        ]
+        if len(rows) != 1:
+            return None
+        row_title, row_badge = rows[0]
+        exact_attr = any(gemini_ax.titles_equal(c, row_title) for c in own_titles)
+        truncated_target = any(
+            c.endswith(("…", "...")) and gemini_ax.titles_ellipsis_match(c, row_title)
+            for c in own_titles
+        )
+        return row_badge if (exact_attr or truncated_target) else None
+
     def check_task_once(
         self,
         record: dict[str, Any],
@@ -2034,20 +2082,7 @@ class GeminiDesktopClient:
         # Only badges from rows that are this task's own titles (current title, titles it
         # was observed under, titles carrying its taskId) may drive the task state. Rows
         # matched through an alias of a reused logical name belong to another chat.
-        badge_rows = [(t, b) for t, b in observed_rows if _title_is_own(t)]
-        if len(badge_rows) == 1:
-            row_title, row_badge = badge_rows[0]
-            exact_attr = any(
-                gemini_ax.titles_equal(c, row_title) for c in own_titles
-            )
-            truncated_target = any(
-                c.endswith(("…", "...")) and gemini_ax.titles_ellipsis_match(c, row_title)
-                for c in own_titles
-            )
-            if exact_attr or truncated_target:
-                badge = row_badge
-            # Otherwise the only matching own title is a truncated prefix of a longer title;
-            # it may still be a different chat, so its badge must not drive this task.
+        badge = self._resolve_task_badge(observed_rows, own_titles)
 
         def _record_lookup_failure(reason: str) -> dict[str, Any]:
             now_ts = now_iso()
@@ -2090,20 +2125,8 @@ class GeminiDesktopClient:
         # The grace clock must survive across one-shot `poll` invocations: each call is a new
         # process, so an in-memory timer restarts at every check and a plain `poll` never
         # settles. Persist the idle start on the record instead.
-        idle_wall = record.get("idleSince")
-        needs_attention_now = record.get("status") == "needs_attention"
-        if effective_grace > 0 and not idle_wall and not needs_attention_now:
-            _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
+        if self._wait_idle_grace(record, effective_grace, _persist):
             return record
-        if idle_wall and effective_grace > 0 and not needs_attention_now:
-            elapsed = iso_age_seconds(idle_wall)
-            if elapsed is None or elapsed < 0:
-                # A corrupt timestamp parses as elapsed 0 forever, and a backwards wall-clock
-                # jump makes it negative forever; either way rewrite it so grace can elapse.
-                _persist({"idleSince": now_iso(), "updatedAt": now_iso()})
-                return record
-            if elapsed < effective_grace:
-                return record
 
         # Re-check outbox right before touching UI
         outbox_result = _complete_from_outbox()

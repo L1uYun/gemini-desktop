@@ -1717,6 +1717,114 @@ class MacOSAXBridge:
             time.sleep(0.05)
         return False
 
+    def _match_sidebar_batch(
+        self,
+        pid: int,
+        batch: list[tuple[int, dict[str, Any]]],
+        target: str,
+        *,
+        press: bool = True,
+    ) -> str:
+        """Match one sidebar batch; press a unique hit unless press=False.
+
+        Returns sidebar/sidebar_ellipsis on success, ambiguous, exact_unpressed /
+        ellipsis_unpressed when a unique row did not switch, or a match_* probe result
+        when press=False.
+        """
+        def _press_and_verify(btn: int, expected_prefix: str) -> bool:
+            # SwiftUI row buttons report -25205 (action unsupported) even though the press
+            # does switch the conversation. Do not read AXTitle from a retained window
+            # handle: after a switch Gemini replaces the window element and the old handle
+            # keeps reporting the previous title forever (verified live).
+            return self._press_and_confirm_title(
+                pid,
+                btn,
+                target,
+                expected_prefix=expected_prefix,
+            )
+
+        def _stem(row_title: str) -> str:
+            # Either side can be ellipsized: Gemini truncates long sidebar rows, and
+            # callers may paste that truncated label straight back from `chats`.
+            for cand in (row_title, target):
+                stem = ellipsis_stem(cand)
+                if len(stem) >= 10:
+                    return stem
+            return ""
+
+        # Several rows carrying the same label are different chats Gemini rendered
+        # identically; pressing the first would silently address the wrong one.
+        exact_hits, ellipsis_hits, ambiguous = classify_title_hits(
+            [(btn, parsed["title"]) for btn, parsed in batch], target
+        )
+        if ambiguous:
+            if press:
+                return "ambiguous"
+            return "match_exact_multi" if len(exact_hits) > 1 else "match_ellipsis_multi"
+        if not exact_hits and not ellipsis_hits:
+            return ""
+        if not press:
+            return "match_exact" if exact_hits else "match_ellipsis"
+
+        if len(exact_hits) == 1:
+            stem = _stem(exact_hits[0][1])
+            if _press_and_verify(exact_hits[0][0], stem):
+                return "sidebar_ellipsis" if stem else "sidebar"
+            # A unique row matched but the press did not switch. Any further matching
+            # row would make the target ambiguous, so the caller must know one was seen.
+            return "exact_unpressed"
+
+        if len(ellipsis_hits) == 1:
+            if _press_and_verify(ellipsis_hits[0][0], _stem(ellipsis_hits[0][1])):
+                return "sidebar_ellipsis"
+            return "ellipsis_unpressed"
+        return ""
+
+    def _open_via_sidebar(self, pid: int, outline: int, target: str, *, deep: bool) -> str:
+        """Fast 80-row scan, then the deep resume pass when requested."""
+        fast_btns = self._iter_sidebar_buttons(outline, max_items=80, max_rows=80)
+        try:
+            fast_result = self._match_sidebar_batch(pid, fast_btns, target)
+        finally:
+            for btn, _ in fast_btns:
+                self.cf.CFRelease(btn)
+        if fast_result == "ambiguous":
+            return "ambiguous"
+        if fast_result in ("sidebar", "sidebar_ellipsis"):
+            # Deep=True only scans beyond row 80 when the fast window misses; a post-hit
+            # full scan cost ~15s per open on a 700-row account.
+            return fast_result
+        method = ""
+        if deep:
+            all_btns = self._iter_sidebar_buttons(outline, max_items=None, start_row=80)
+            try:
+                if fast_result in ("exact_unpressed", "ellipsis_unpressed"):
+                    probe = self._match_sidebar_batch(pid, all_btns, target, press=False)
+                    if target.endswith(("…", "...")):
+                        if probe:
+                            return "ambiguous"
+                    elif fast_result == "exact_unpressed":
+                        if probe in ("match_exact", "match_exact_multi"):
+                            return "ambiguous"
+                    elif probe == "match_exact":
+                        deep_result = self._match_sidebar_batch(pid, all_btns, target)
+                        if deep_result == "ambiguous":
+                            return "ambiguous"
+                        if deep_result in ("sidebar", "sidebar_ellipsis"):
+                            method = deep_result
+                    elif probe:
+                        return "ambiguous"
+                else:
+                    deep_result = self._match_sidebar_batch(pid, all_btns, target)
+                    if deep_result == "ambiguous":
+                        return "ambiguous"
+                    if deep_result in ("sidebar", "sidebar_ellipsis"):
+                        method = deep_result
+            finally:
+                for btn, _ in all_btns:
+                    self.cf.CFRelease(btn)
+        return method
+
     def open_conversation(
         self,
         pid: int,
@@ -1764,128 +1872,13 @@ class MacOSAXBridge:
                 outline = self._ensure_sidebar_open(pid, win)
                 if outline is not None:
                     try:
-                        def _press_and_verify(btn: int, expected_prefix: str) -> bool:
-                            # SwiftUI row buttons report -25205 (action unsupported) even though
-                            # the press does switch the conversation. Trusting the return code
-                            # made every open fall through to the slow menu-bar path.
-                            # Do not read AXTitle from the retained window handle: after a
-                            # conversation switch Gemini replaces the window element, and the
-                            # old handle keeps reporting the previous title forever (verified
-                            # live), which made every sidebar press look like a failure.
-                            return self._press_and_confirm_title(
-                                pid,
-                                btn,
-                                target,
-                                expected_prefix=expected_prefix,
-                            )
-
-                        def _try_press_in_batch(
-                            batch: list[tuple[int, dict[str, Any]]],
-                            press: bool = True,
-                        ) -> str:
-                            def _stem(row_title: str) -> str:
-                                # Either side can be ellipsized: Gemini truncates long
-                                # sidebar rows, and callers may paste that truncated label
-                                # straight back from `chats`.
-                                for cand in (row_title, target):
-                                    s = ellipsis_stem(cand)
-                                    if len(s) >= 10:
-                                        return s
-                                return ""
-
-                            # Several rows carrying the same label are different chats
-                            # Gemini rendered identically; pressing the first would silently
-                            # address the wrong one.
-                            exact_hits, ellipsis_hits, ambiguous = classify_title_hits(
-                                [(btn, parsed["title"]) for btn, parsed in batch], target
-                            )
-                            if ambiguous:
-                                if press:
-                                    return "ambiguous"
-                                return (
-                                    "match_exact_multi"
-                                    if len(exact_hits) > 1
-                                    else "match_ellipsis_multi"
-                                )
-                            if not exact_hits and not ellipsis_hits:
-                                return ""
-                            if not press:
-                                return "match_exact" if exact_hits else "match_ellipsis"
-
-                            if len(exact_hits) == 1:
-                                stem = _stem(exact_hits[0][1])
-                                if _press_and_verify(exact_hits[0][0], stem):
-                                    return "sidebar_ellipsis" if stem else "sidebar"
-                                # A unique row matched but the press did not switch. Any
-                                # further matching row (in the resumed scan) would make the
-                                # target ambiguous, so the caller must know one was seen.
-                                return "exact_unpressed"
-
-                            if len(ellipsis_hits) == 1:
-                                if _press_and_verify(
-                                    ellipsis_hits[0][0], _stem(ellipsis_hits[0][1])
-                                ):
-                                    return "sidebar_ellipsis"
-                                return "ellipsis_unpressed"
-                            return ""
-
-                        # Fast pass: check the first 80 sidebar rows (~40ms) before the rest.
-                        fast_btns = self._iter_sidebar_buttons(
-                            outline, max_items=80, max_rows=80
+                        sidebar_result = self._open_via_sidebar(
+                            pid, outline, target, deep=deep
                         )
-                        fast_result = ""
-                        try:
-                            fast_result = _try_press_in_batch(fast_btns)
-                        finally:
-                            for btn, _ in fast_btns:
-                                self.cf.CFRelease(btn)
-                        if fast_result == "ambiguous":
+                        if sidebar_result == "ambiguous":
                             return False, "ambiguous_title"
-                        if fast_result in ("sidebar", "sidebar_ellipsis"):
-                            # Deep=True only scans beyond row 80 when the fast window
-                            # misses. Scanning the rest after every successful fast hit
-                            # cost ~15s per open on a 700-row account and switched the
-                            # window before reporting ambiguity.
-                            method = fast_result
-
-                        if deep and not method:
-                            # The first 80 raw rows were just checked; resume after them instead
-                            # of re-parsing the whole sidebar from row 0.
-                            all_btns = self._iter_sidebar_buttons(
-                                outline, max_items=None, start_row=80
-                            )
-                            try:
-                                if fast_result in ("exact_unpressed", "ellipsis_unpressed"):
-                                    probe = _try_press_in_batch(all_btns, press=False)
-                                    if target.endswith(("…", "...")):
-                                        # A second matching row answers to the same title.
-                                        if probe:
-                                            return False, "ambiguous_title"
-                                    elif fast_result == "exact_unpressed":
-                                        # The exact row failed to switch; deeper prefix rows
-                                        # are other chats, so retry via menu/search instead.
-                                        # Only a second exact row makes this ambiguous.
-                                        if probe in ("match_exact", "match_exact_multi"):
-                                            return False, "ambiguous_title"
-                                    elif probe == "match_exact":
-                                        # A full target's exact row sits deeper; the failed
-                                        # fast hit was only another chat sharing the prefix.
-                                        deep_result = _try_press_in_batch(all_btns)
-                                        if deep_result == "ambiguous":
-                                            return False, "ambiguous_title"
-                                        if deep_result in ("sidebar", "sidebar_ellipsis"):
-                                            method = deep_result
-                                    elif probe:
-                                        return False, "ambiguous_title"
-                                else:
-                                    deep_result = _try_press_in_batch(all_btns)
-                                    if deep_result == "ambiguous":
-                                        return False, "ambiguous_title"
-                                    if deep_result in ("sidebar", "sidebar_ellipsis"):
-                                        method = deep_result
-                            finally:
-                                for btn, _ in all_btns:
-                                    self.cf.CFRelease(btn)
+                        if sidebar_result:
+                            method = sidebar_result
                     finally:
                         self.cf.CFRelease(outline)
 
