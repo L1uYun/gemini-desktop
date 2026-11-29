@@ -885,6 +885,16 @@ class TestTitleAddressing(unittest.TestCase):
         self.assertEqual(
             gd.GeminiDesktopClient._titles_containing_task_id(titles[:2], "audit"), []
         )
+        prefix_collisions = [
+            "[[GEMINI_CLI_START:audit-2]]",
+            "[CLI Auto-Dispatch] taskId=audit-2",
+        ]
+        self.assertEqual(
+            gd.GeminiDesktopClient._titles_containing_task_id(prefix_collisions, "audit"), []
+        )
+        self.assertFalse(
+            gd.GeminiDesktopClient._title_has_exact_task_marker(prefix_collisions[1], "audit")
+        )
 
     def test_restore_front_after_show_returns_focus_immediately(self) -> None:
         """File > Open App may restore the window, but the previous app must come back at once."""
@@ -2065,7 +2075,8 @@ class TestR7Regressions(_StateTestCase):
         drv.poll_states[renamed] = [{
             "has_window": True, "window_title": renamed, "busy": True,
             "confirmation_card": None, "has_copy_button": True,
-            "chunks": [tid], "text": tid, "truncated": False,
+            "chunks": [f"[[GEMINI_CLI_START:{tid}]]"],
+            "text": f"[[GEMINI_CLI_START:{tid}]]", "truncated": False,
         }]
         client = self._client(drv)
         client.setup()
@@ -2085,7 +2096,8 @@ class TestR7Regressions(_StateTestCase):
         drv.poll_states[renamed] = [{
             "has_window": True, "window_title": renamed, "busy": True,
             "confirmation_card": None, "has_copy_button": True,
-            "chunks": [tid], "text": tid, "truncated": False,
+            "chunks": [f"[[GEMINI_CLI_START:{tid}]]"],
+            "text": f"[[GEMINI_CLI_START:{tid}]]", "truncated": False,
         }]
         client = self._client(drv)
         client.setup()
@@ -3192,8 +3204,8 @@ class TestR15Regressions(_StateTestCase):
                 "busy": False,
                 "confirmation_card": None,
                 "has_copy_button": True,
-                "chunks": [f"Reply about {tid}"],
-                "text": f"Reply about {tid}",
+                "chunks": [f"[[GEMINI_CLI_START:{tid}]]\nReply about {tid}"],
+                "text": f"[[GEMINI_CLI_START:{tid}]]\nReply about {tid}",
                 "truncated": False,
             }
         ]
@@ -3636,6 +3648,77 @@ class TestR18Regressions(_StateTestCase):
         self.assertEqual(open_reason, "ambiguous_title")
         self.assertEqual(calls, [], "an ambiguous title must not trigger recent-chat probing")
 
+    def test_failed_recent_probe_keeps_the_original_open_reason(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        tid = "20261129-120000-other"
+        record = self._record(tid, "Daily Review", titleConfirmed=True)
+        calls: list[int] = []
+        client._open_task_chat = lambda *_a, **_k: (False, "", "title_mismatch:Other", None)  # type: ignore[method-assign]
+        client._probe_recent_task_chat = lambda *_a, **_k: (  # type: ignore[method-assign]
+            calls.append(1) or (False, "conversation_not_found", None, ["Daily Review"])
+        )
+        _ok_win, _win_failure, ok_open, open_reason, _poll, _cands = (
+            client._open_and_poll_task_unlocked(
+                drv,
+                1,
+                record,
+                candidates=["Daily Review"],
+                own_titles=["Daily Review"],
+                task_marker=tid,
+                sidebar_ok=True,
+                sidebar_titles={"Daily Review"},
+                current_win_title="Daily Review",
+            )
+        )
+        self.assertFalse(ok_open)
+        self.assertEqual(open_reason, "title_mismatch:Other")
+        self.assertEqual(calls, [1], "a non-terminal failure may still probe recent chats")
+
+    def test_check_task_once_skips_task_id_titles_in_raw_mode(self) -> None:
+        drv = FakeAXDriver()
+        row = "Unit 20261129-120000-test"
+        drv.conversations = [{"title": row, "pinned": False, "badge": "ready"}]
+        drv.active_title = "Quick"
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-120000-test"
+        record = self._record(
+            tid, "Quick", rawMode=True, sentMessage="hi", titleConfirmed=True
+        )
+        gd.atomic_write_json(client.task_file(tid), record)
+        captured: dict = {}
+
+        def fake_open(_drv, _pid, _record, **kwargs):
+            captured.update(kwargs)
+            return True, "", False, "conversation_not_found", {}, kwargs["candidates"]
+
+        client._open_and_poll_task_unlocked = fake_open  # type: ignore[method-assign]
+        client.check_task_once(record, grace_seconds=0.0)
+        self.assertNotIn(row, captured["candidates"])
+        self.assertNotIn(row, captured["own_titles"])
+
+    def test_check_task_once_keeps_a_bare_task_id_title_as_candidate_only(self) -> None:
+        drv = FakeAXDriver()
+        row = "Unit 20261129-120000-test"
+        drv.conversations = [{"title": row, "pinned": False, "badge": "ready"}]
+        drv.active_title = "Quick"
+        client = self._client(drv)
+        client.setup()
+        tid = "20261129-120000-test"
+        record = self._record(tid, "Quick", titleConfirmed=False)
+        gd.atomic_write_json(client.task_file(tid), record)
+        captured: dict = {}
+
+        def fake_open(_drv, _pid, _record, **kwargs):
+            captured.update(kwargs)
+            return True, "", False, "conversation_not_found", {}, kwargs["candidates"]
+
+        client._open_and_poll_task_unlocked = fake_open  # type: ignore[method-assign]
+        client.check_task_once(record, grace_seconds=0.0)
+        self.assertIn(row, captured["candidates"])
+        self.assertNotIn(row, captured["own_titles"])
+
 
 class TestR19Regressions(_StateTestCase):
     """Guards for the nineteenth review: an unconfirmed auto title must stay unconfirmed,
@@ -3862,7 +3945,9 @@ class TestR29Architecture(_StateTestCase):
         cands, own, marker = client._task_match_context(framed)
         self.assertEqual(cands, ["Old Alias", "Logical"])
         self.assertEqual(own, [])
-        self.assertEqual(marker, "20261129-120000-abc123")
+        self.assertEqual(
+            marker, f"{gd.SENTINEL_START_PREFIX}20261129-120000-abc123{gd.SENTINEL_SUFFIX}"
+        )
 
         raw_short = self._record("t1", "Logical", rawMode=True, sentMessage="hi")
         _, _, marker_short = client._task_match_context(raw_short)

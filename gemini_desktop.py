@@ -885,22 +885,36 @@ class GeminiDesktopClient:
         }
 
     @staticmethod
-    def _titles_containing_task_id(titles: list[str], tid: str) -> list[str]:
+    def _title_has_exact_task_marker(title: str, tid: str) -> bool:
+        """True only for a complete start sentinel or a boundary-safe taskId= marker."""
+        if not title or not tid:
+            return False
+        if f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}" in title:
+            return True
+        return re.search(
+            rf"(?:^|[^A-Za-z0-9_.-])taskId={re.escape(tid)}(?![A-Za-z0-9_.-])", title
+        ) is not None
+
+    @classmethod
+    def _titles_containing_task_id(cls, titles: list[str], tid: str) -> list[str]:
         if not tid:
             return []
-        marker = f"{SENTINEL_START_PREFIX}{tid}"
-        hits = [
-            t
-            for t in titles
-            if isinstance(t, str) and (marker in t or f"taskId={tid}" in t)
-        ]
+        hits = [t for t in titles if isinstance(t, str) and cls._title_has_exact_task_marker(t, tid)]
         if hits:
             return list(dict.fromkeys(hits))
         # The default task id is a long timestamp+token and safe to search as a bare
         # substring. A short custom --task-id can be an ordinary word ("audit", "test"),
-        # so only trust it when the dispatch marker above is actually present.
+        # so only trust it when the complete dispatch marker above is present. Bare
+        # matches never promote a title to own_titles; callers still verify the body.
         if re.fullmatch(r"\d{8}-\d{6}-[0-9A-Za-z]+", tid):
-            return list(dict.fromkeys(t for t in titles if isinstance(t, str) and tid in t))
+            pattern = re.compile(
+                rf"(?<![A-Za-z0-9_.-]){re.escape(tid)}(?![A-Za-z0-9_.-])"
+            )
+            return list(
+                dict.fromkeys(
+                    t for t in titles if isinstance(t, str) and pattern.search(t)
+                )
+            )
         return []
 
     @staticmethod
@@ -1498,7 +1512,7 @@ class GeminiDesktopClient:
         raw_mode = bool(record.get("rawMode", False))
         sent_collapsed = " ".join(str(record.get("sentMessage") or "").split())
         if not raw_mode:
-            task_marker = tid
+            task_marker = f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}"
         elif len(sent_collapsed) >= 24:
             task_marker = sent_collapsed[:120]
         else:
@@ -1824,8 +1838,7 @@ class GeminiDesktopClient:
             tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
             if tid_titles:
                 candidates = list(dict.fromkeys([*tid_titles, *candidates]))
-                marker = f"{SENTINEL_START_PREFIX}{tid}"
-                marked = [t for t in tid_titles if marker in t or f"taskId={tid}" in t]
+                marked = [t for t in tid_titles if self._title_has_exact_task_marker(t, tid)]
                 if marked:
                     own_titles = list(dict.fromkeys([*marked, *own_titles]))
 
