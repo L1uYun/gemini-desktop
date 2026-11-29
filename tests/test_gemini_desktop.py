@@ -3774,3 +3774,64 @@ class TestR18Regressions(unittest.TestCase):
         ]
         client = self._client(drv)
         self.assertEqual(client._recent_chat_titles(drv, 1, limit=2), ["Recent A", "Recent B"])
+
+
+class TestR19Regressions(unittest.TestCase):
+    """Guards for the nineteenth review: an unconfirmed auto title must stay unconfirmed,
+    raw extraction must search the sent bubble only after the baseline, and a truncated
+    hit must treat an identical truncated row below the fast window as ambiguous."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.addCleanup(self.tmp.cleanup)
+
+    def _client(self, drv: FakeAXDriver | None = None) -> "gd.GeminiDesktopClient":
+        return gd.GeminiDesktopClient(state_dir=self.state_dir, ax_driver=drv or FakeAXDriver())
+
+    def test_missing_auto_title_keeps_title_confirmed_false(self) -> None:
+        class UntitledDriver(FakeAXDriver):
+            def wait_for_chat_title(self, pid: int, timeout_s: float = 3.0) -> str:
+                return ""
+
+        drv = UntitledDriver()
+        client = self._client(drv)
+        record = client.dispatch_task("Brand New", "hello", create_if_missing=True)
+        self.assertFalse(record["titleConfirmed"])
+        self.assertEqual(record["chat"], "Brand New")
+        self.assertTrue(drv.submitted, "dispatch must still send the real prompt")
+
+    def test_repeated_raw_prompt_waits_for_the_new_turn(self) -> None:
+        base = ["Continue", "Old part 1", "Old part 2"]
+        tid = "20261129-220000-r19raw"
+        has, reply = gd.extract_gemini_reply(
+            "",
+            tid,
+            baseline_chunks=base,
+            current_chunks=[*base, "Continue"],
+            raw_mode=True,
+            sent_message="Continue",
+        )
+        self.assertFalse(has)
+        self.assertEqual(reply, "", "an unanswered repeat must not return the old reply")
+        has, reply = gd.extract_gemini_reply(
+            "",
+            tid,
+            baseline_chunks=base,
+            current_chunks=[*base, "Continue", "New answer"],
+            raw_mode=True,
+            sent_message="Continue",
+        )
+        self.assertFalse(has)
+        self.assertEqual(reply, "New answer")
+
+    def test_truncated_hit_is_ambiguous_with_a_matching_row_below_the_window(self) -> None:
+        truncated = "Project Alpha Review…"
+        full = "Project Alpha Review 2026"
+        rows = [truncated] + [f"Filler {i}" for i in range(79)] + [truncated]
+        bridge = _PagedOpenStub(
+            has_sidebar=True, rows=rows, menu_ok=False, after_title=full
+        )
+        ok, reason = bridge.open_conversation(1, full, deep=True)
+        self.assertFalse(ok)
+        self.assertEqual(reason, "ambiguous_title")

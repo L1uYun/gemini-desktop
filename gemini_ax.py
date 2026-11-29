@@ -1884,7 +1884,9 @@ class MacOSAXBridge:
                             if deep:
                                 # The last addressing attempt must not pick one of two chats
                                 # that share a label just because the duplicate sits below the
-                                # fast 80-row window.
+                                # fast 80-row window. A truncated fast hit counts as a label
+                                # match too: its full title verified, but an identical
+                                # truncated row below is still indistinguishable.
                                 rest_btns = self._iter_sidebar_buttons(
                                     outline, max_items=None, start_row=80
                                 )
@@ -1895,6 +1897,7 @@ class MacOSAXBridge:
                                         self.cf.CFRelease(btn)
                                 if probe and (
                                     target.endswith(("…", "..."))
+                                    or fast_result == "sidebar_ellipsis"
                                     or probe in ("match_exact", "match_exact_multi")
                                 ):
                                     return False, "ambiguous_title"

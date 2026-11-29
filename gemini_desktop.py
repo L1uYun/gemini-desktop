@@ -457,34 +457,12 @@ def extract_gemini_reply(
                     if last_start_idx == -1 or idx < last_start_idx:
                         cut_idx = max(cut_idx, idx + 1)
 
-        # Raw mode has no start marker, so locate the new user bubble directly. The stored
-        # baseline is only a tail and may repeat earlier in the transcript (a short "OK"
-        # prompt), which made the forward block search cut at the older turn.
-        raw_bubble_end = 0
-        if raw_mode and sent_message and last_start_idx == -1:
-            sent_norm = sent_message.strip()
-            sent_lines = [ln.strip() for ln in sent_norm.splitlines() if ln.strip()]
-            if sent_norm:
-                matches = [idx for idx, ch in enumerate(chunks) if ch.strip() == sent_norm]
-                if not matches and len(sent_lines) >= 2:
-                    span = len(sent_lines)
-                    for idx in range(len(chunks) - span + 1):
-                        if [c.strip() for c in chunks[idx : idx + span]] == sent_lines:
-                            matches.append(idx + span - 1)
-                if matches:
-                    # Prefer a match that still has content after it: the final chunk can
-                    # be a reply that repeats the prompt verbatim.
-                    non_final = [idx for idx in matches if idx < len(chunks) - 1]
-                    raw_bubble_end = (non_final or matches)[-1] + 1
-        if raw_bubble_end:
-            cut_idx = max(cut_idx, raw_bubble_end)
-
         baseline_already_passed = (
             bool(base)
             and last_start_idx != -1
             and base[-1] in chunks[:last_start_idx]
         )
-        if base and not baseline_already_passed and not raw_bubble_end:
+        if base and not baseline_already_passed:
             if last_start_idx == -1:
                 # The stored baseline may be a clipped tail (C4..C11) while the transcript
                 # still starts at C0. Locate the whole stored block first; comparing only
@@ -521,6 +499,26 @@ def extract_gemini_reply(
             # When the echo was found, everything after it is this task's reply. Searching
             # baseline anchors there used to cut the reply at any repeated heading (for
             # example "## Summary") whose baseline copy had scrolled out of the AX tree.
+
+        # Raw mode has no start marker. Search for the sent bubble only after the
+        # baseline: an identical prompt from an earlier turn must not become this turn's
+        # boundary, and a prompt that has not been answered yet is still cut off.
+        if raw_mode and sent_message:
+            sent_norm = sent_message.strip()
+            sent_lines = [ln.strip() for ln in sent_norm.splitlines() if ln.strip()]
+            if sent_norm:
+                found = False
+                for idx in range(cut_idx, len(chunks)):
+                    if chunks[idx].strip() == sent_norm:
+                        cut_idx = idx + 1
+                        found = True
+                        break
+                if not found and len(sent_lines) >= 2:
+                    span = len(sent_lines)
+                    for idx in range(cut_idx, len(chunks) - span + 1):
+                        if [c.strip() for c in chunks[idx : idx + span]] == sent_lines:
+                            cut_idx = idx + span
+                            break
 
         tail_chunks = chunks[cut_idx:]
 
@@ -1682,6 +1680,10 @@ class GeminiDesktopClient:
                                     )
                                 fresh_chat = True
                                 just_created = True
+                                # No title has been observed for this chat yet; claiming
+                                # otherwise would let its requested name skip the task-marker
+                                # check in later polls.
+                                title_confirmed = False
                                 # The requested title is what the user asked for; the alias
                                 # may point at a deleted conversation and must not seed the
                                 # new chat's title hint or rename target.
@@ -2246,7 +2248,13 @@ class GeminiDesktopClient:
             chat_title = active_now
             updates["chat"] = chat_title
         observed = list(
-            dict.fromkeys([t for t in [active_now, *record.get("observedTitles", [])] if t])
+            dict.fromkeys(
+                [
+                    t
+                    for t in [active_now, *record.get("observedTitles", [])]
+                    if t and t not in gemini_ax.NEW_CHAT_TITLES
+                ]
+            )
         )[:6]
         if observed != list(record.get("observedTitles") or []):
             updates["observedTitles"] = observed
