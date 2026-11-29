@@ -1829,7 +1829,7 @@ class MacOSAXBridge:
                         return True
                     if s_role == "AXButton":
                         s_ident = self._get_str(sib, "AXIdentifier")
-                        if s_ident == "copy-button-copy-button" or s_ident.startswith("code-widget-"):
+                        if s_ident == "copy-button-copy-button" or "code-widget" in s_ident:
                             return True
                 return False
 

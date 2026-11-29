@@ -202,7 +202,7 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 ## 开发
 
 ```bash
-./scripts/check.sh    # 197 项离线单测，不碰真实 Gemini
+./scripts/check.sh    # 201 项离线单测，不碰真实 Gemini
 ```
 
 仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。

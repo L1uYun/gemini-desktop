@@ -661,6 +661,23 @@ class TestAXThinkingSummaryFilter(unittest.TestCase):
         self.assertFalse(bridge._is_thinking_summary_heading(10, "userMessage.expandButton"))
         self.assertFalse(bridge._is_thinking_summary_heading(20, ""))
 
+        # A long reply can expose one composite copy/code-widget button instead of a
+        # standalone code-widget-* child; the heading filter must recognize it too.
+        composite = gemini_ax.MacOSAXBridge.__new__(gemini_ax.MacOSAXBridge)
+        composite.cf = StubCF({3000: [30, 31]})
+        attrs2 = {
+            (30, "AXParent"): 3000,
+            (3000, "AXChildren"): 3000,
+        }
+        strs2 = {
+            (30, "AXRole"): "AXHeading",
+            (31, "AXRole"): "AXButton",
+            (31, "AXIdentifier"): "copy-button-copy-button-code-widget-download-button-code-widget",
+        }
+        composite._copy_attr = lambda el, name: attrs2.get((el, name), 0)  # type: ignore[method-assign]
+        composite._get_str = lambda el, name: strs2.get((el, name), "")  # type: ignore[method-assign]
+        self.assertTrue(composite._is_thinking_summary_heading(30, ""))
+
 
 class TestCreateChatRenamePolicy(_CLITestCase):
     """Renaming opens Gemini's inline editor and activates the app, so it is opt-in only."""
@@ -857,6 +874,17 @@ class TestTitleAddressing(unittest.TestCase):
             "无关",
         ]
         self.assertEqual(gd.GeminiDesktopClient._titles_containing_task_id(titles, tid), [titles[1]])
+        bare = f"规则审计 {tid}"
+        self.assertEqual(gd.GeminiDesktopClient._titles_containing_task_id([bare], tid), [bare])
+
+    def test_short_custom_task_id_requires_the_dispatch_marker(self) -> None:
+        titles = ["Security audit", "Unit test results", "[[GEMINI_CLI_START:audit]]"]
+        self.assertEqual(
+            gd.GeminiDesktopClient._titles_containing_task_id(titles, "audit"), [titles[2]]
+        )
+        self.assertEqual(
+            gd.GeminiDesktopClient._titles_containing_task_id(titles[:2], "audit"), []
+        )
 
     def test_restore_front_after_show_returns_focus_immediately(self) -> None:
         """File > Open App may restore the window, but the previous app must come back at once."""
@@ -2116,6 +2144,35 @@ class TestR7Regressions(_StateTestCase):
         )
         self.assertEqual(out.get("status"), "in_flight")
         self.assertEqual(client.load_task(tid).get("status"), "in_flight")
+
+    def test_second_completion_cannot_overwrite_the_first(self) -> None:
+        client = self._client()
+        client.setup()
+        tid = "20261128-170000-ffffff"
+        gd.atomic_write_json(
+            client.task_file(tid),
+            self._record(
+                tid,
+                "Reviewer",
+                status="completed",
+                channel="outbox_json",
+                reply="first reply",
+                completedAt=gd.now_iso(),
+            ),
+        )
+        out = client.update_task(
+            tid,
+            {
+                "status": "completed",
+                "channel": "ax_sentinel",
+                "reply": "second reply",
+                "updatedAt": gd.now_iso(),
+            },
+        )
+        self.assertEqual(out.get("channel"), "outbox_json")
+        self.assertEqual(out.get("reply"), "first reply")
+        self.assertEqual(client.load_task(tid).get("channel"), "outbox_json")
+        self.assertEqual(client.load_task(tid).get("reply"), "first reply")
 
     def test_single_poll_json_exposes_confirmation_card(self) -> None:
         drv = FakeAXDriver()
@@ -3442,6 +3499,32 @@ class TestR18Regressions(_StateTestCase):
             self.assertEqual(record["chat"], "Auto V2")
             self.assertTrue(drv.submitted, "the real prompt must be sent after adopting the title")
 
+    def test_seeded_create_aborts_if_the_window_falls_back_to_new_chat(self) -> None:
+        class HijackedSeedDriver(self._SeededCreateDriver):
+            def poll_conversation(self, pid: int) -> dict:
+                info = super().poll_conversation(pid)
+                info.update(
+                    window_title="New chat",
+                    chunks=[],
+                    text="",
+                    has_copy_button=False,
+                )
+                return info
+
+        drv = HijackedSeedDriver("auto_titled", "Auto V1", "Auto V2")
+        client = self._client(drv)
+        with self.assertRaises(gd.GeminiCLIError) as ctx:
+            client.dispatch_task(
+                "My Review",
+                "hello",
+                create_if_missing=True,
+                rename_on_create=True,
+                wait_for_reply_on_create=False,
+                poll_interval=0.01,
+            )
+        self.assertEqual(ctx.exception.code, "fresh_chat_lost")
+        self.assertFalse(drv.submitted, "must not send into a new empty chat")
+
     def test_fail_if_busy_waits_out_our_own_seed_generation(self) -> None:
         class BusySeedDriver(TestR18Regressions._SeededCreateDriver):
             def __init__(self) -> None:
@@ -3524,6 +3607,34 @@ class TestR18Regressions(_StateTestCase):
         self.assertEqual(titles, set())
         self.assertFalse(ok)
         self.assertEqual(title, "")
+
+    def test_ambiguous_open_does_not_probe_recent_chats(self) -> None:
+        drv = FakeAXDriver()
+        client = self._client(drv)
+        tid = "20261129-120000-ambig"
+        record = self._record(tid, "Daily Review", titleConfirmed=True)
+        calls: list[int] = []
+        client._open_task_chat = lambda *_a, **_k: (False, "", "ambiguous_title", None)  # type: ignore[method-assign]
+        client._probe_recent_task_chat = lambda *_a, **_k: (  # type: ignore[method-assign]
+            calls.append(1) or (False, "conversation_not_found", None, ["Daily Review"])
+        )
+        ok_win, _win_failure, ok_open, open_reason, _poll, _cands = (
+            client._open_and_poll_task_unlocked(
+                drv,
+                1,
+                record,
+                candidates=["Daily Review"],
+                own_titles=["Daily Review"],
+                task_marker=tid,
+                sidebar_ok=True,
+                sidebar_titles={"Daily Review"},
+                current_win_title="Daily Review",
+            )
+        )
+        self.assertTrue(ok_win)
+        self.assertFalse(ok_open)
+        self.assertEqual(open_reason, "ambiguous_title")
+        self.assertEqual(calls, [], "an ambiguous title must not trigger recent-chat probing")
 
 
 class TestR19Regressions(_StateTestCase):

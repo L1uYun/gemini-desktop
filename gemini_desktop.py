@@ -685,7 +685,6 @@ class GeminiDesktopClient:
                 preserve_completed
                 and current.get("status") == "completed"
                 and current.get("reply") is not None
-                and updates.get("status") != "completed"
             ):
                 return current
             current.update(updates)
@@ -889,7 +888,20 @@ class GeminiDesktopClient:
     def _titles_containing_task_id(titles: list[str], tid: str) -> list[str]:
         if not tid:
             return []
-        return list(dict.fromkeys(t for t in titles if isinstance(t, str) and tid in t))
+        marker = f"{SENTINEL_START_PREFIX}{tid}"
+        hits = [
+            t
+            for t in titles
+            if isinstance(t, str) and (marker in t or f"taskId={tid}" in t)
+        ]
+        if hits:
+            return list(dict.fromkeys(hits))
+        # The default task id is a long timestamp+token and safe to search as a bare
+        # substring. A short custom --task-id can be an ordinary word ("audit", "test"),
+        # so only trust it when the dispatch marker above is actually present.
+        if re.fullmatch(r"\d{8}-\d{6}-[0-9A-Za-z]+", tid):
+            return list(dict.fromkeys(t for t in titles if isinstance(t, str) and tid in t))
+        return []
 
     @staticmethod
     def _poll_starts_with_seed(poll: dict[str, Any], seed: str) -> bool:
@@ -1165,19 +1177,33 @@ class GeminiDesktopClient:
         """Guard a freshly created chat against hijacking and verify the active window title."""
         active_title = str(poll.get("window_title") or "")
         seed_matches = st.is_seeded and self._poll_starts_with_seed(poll, st.requested_title)
-        if (
+        needs_reopen = bool(
             st.is_fresh
-            and active_title
-            and active_title not in NEW_CHAT_TITLES
-            and not titles_match(st.chat_title, active_title)
             and not seed_matches
-        ):
+            and (
+                (
+                    st.is_seeded
+                    and st.title_confirmed
+                    and (not active_title or active_title in NEW_CHAT_TITLES)
+                )
+                or (
+                    active_title
+                    and active_title not in NEW_CHAT_TITLES
+                    and not titles_match(st.chat_title, active_title)
+                )
+            )
+        )
+        if needs_reopen:
             re_cands = list(dict.fromkeys([st.chat_title, *self.resolve_chat_titles(st.requested_title)]))
             ok_reopen, _, _ = self._open_any_title(drv, pid, re_cands)
             if not ok_reopen:
                 raise GeminiCLIError("fresh_chat_lost", "新建的对话在发送前被其它进程切走，已中止发送以避免串聊。")
             poll = drv.poll_conversation(pid)
             active_title = str(poll.get("window_title") or "")
+            if st.is_seeded and st.title_confirmed and (
+                not active_title or active_title in NEW_CHAT_TITLES
+            ):
+                raise GeminiCLIError("fresh_chat_lost", "新建的对话在发送前被其它进程切走，已中止发送以避免串聊。")
             if active_title and active_title not in NEW_CHAT_TITLES and not titles_match(st.chat_title, active_title):
                 raise GeminiCLIError("fresh_chat_lost", "新建的对话在发送前被其它进程切走，已中止发送以避免串聊。")
 
@@ -1628,10 +1654,22 @@ class GeminiDesktopClient:
             )
             if ok_open and verified_probe is not None:
                 probe = verified_probe
-        if not ok_open and not tried_recent and self._is_fresh_task(record):
-            ok_open, open_reason, probe, candidates = self._probe_recent_task_chat(
+        if (
+            not ok_open
+            and not tried_recent
+            and self._is_fresh_task(record)
+            and open_reason not in ("ambiguous_title", "app_hidden", "app_not_full_view")
+        ):
+            probed_ok, probed_reason, probed_poll, probed_candidates = self._probe_recent_task_chat(
                 drv, pid, record, candidates=candidates, task_marker=task_marker
             )
+            if probed_ok:
+                ok_open, open_reason, probe, candidates = (
+                    True,
+                    probed_reason,
+                    probed_poll,
+                    probed_candidates,
+                )
         poll = (probe if probe is not None else drv.poll_conversation(pid)) if ok_open else {}
         return True, "", ok_open, open_reason, poll, candidates
 
@@ -1781,10 +1819,15 @@ class GeminiDesktopClient:
         drv, pid = self.require_ready_gui()
         observed_rows, seen_titles, sidebar_titles, sidebar_ok, current_win_title = self._scan_recent_sidebar(drv, pid)
 
-        tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), record["taskId"])
-        if tid_titles:
-            candidates = list(dict.fromkeys([*tid_titles, *candidates]))
-            own_titles = list(dict.fromkeys([*tid_titles, *own_titles]))
+        if not record.get("rawMode", False):
+            tid = record["taskId"]
+            tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
+            if tid_titles:
+                candidates = list(dict.fromkeys([*tid_titles, *candidates]))
+                marker = f"{SENTINEL_START_PREFIX}{tid}"
+                marked = [t for t in tid_titles if marker in t or f"taskId={tid}" in t]
+                if marked:
+                    own_titles = list(dict.fromkeys([*marked, *own_titles]))
 
         badge = self._resolve_task_badge(observed_rows, own_titles)
         early_badge = self._apply_sidebar_badge(record, badge)
