@@ -891,8 +891,9 @@ class GeminiDesktopClient:
             return False
         if f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}" in title:
             return True
+        boundary = r"A-Za-z0-9_.\-…⋯"
         return re.search(
-            rf"(?:^|[^A-Za-z0-9_.-])taskId={re.escape(tid)}(?![A-Za-z0-9_.-])", title
+            rf"(?:^|[^{boundary}])taskId={re.escape(tid)}(?![{boundary}])", title
         ) is not None
 
     @classmethod
@@ -931,7 +932,7 @@ class GeminiDesktopClient:
         return bool(body) and (body == want or body.startswith(want + "\n"))
 
     def _open_any_title(self, drv: Any, pid: int, titles: list[str]) -> tuple[bool, str, str]:
-        ok, actual, reason, _ = self._open_task_chat(drv, pid, titles, "", [])
+        ok, actual, reason, _ = self._open_task_chat(drv, pid, titles, (), [])
         return ok, actual, reason
 
     def _open_task_chat(
@@ -939,7 +940,7 @@ class GeminiDesktopClient:
         drv: Any,
         pid: int,
         titles: list[str],
-        marker: str,
+        marker: tuple[str, ...],
         own_titles: list[str],
     ) -> tuple[bool, str, str, dict[str, Any] | None]:
         """Open a task's chat and verify the dispatch marker in its body."""
@@ -966,7 +967,8 @@ class GeminiDesktopClient:
             if not marker or any(titles_match(t, cand, mode="exact") for t in own_exact):
                 return True, actual or cand, reason, None
             probe = drv.poll_conversation(pid)
-            if marker in " ".join(str(probe.get("text") or "").split()):
+            body = " ".join(str(probe.get("text") or "").split())
+            if any(m and m in body for m in marker):
                 return True, actual or cand, reason, probe
             last_reason = f"title_mismatch:{actual or '(empty)'}"
         return False, "", last_reason, None
@@ -1499,7 +1501,9 @@ class GeminiDesktopClient:
         )
         return row_badge if (exact_attr or truncated_target) else None
 
-    def _task_match_context(self, record: dict[str, Any]) -> tuple[list[str], list[str], str]:
+    def _task_match_context(
+        self, record: dict[str, Any]
+    ) -> tuple[list[str], list[str], tuple[str, ...]]:
         tid = record["taskId"]
         chat_title = record["chat"]
         requested_chat = str(record.get("requestedChat") or chat_title)
@@ -1512,12 +1516,15 @@ class GeminiDesktopClient:
         raw_mode = bool(record.get("rawMode", False))
         sent_collapsed = " ".join(str(record.get("sentMessage") or "").split())
         if not raw_mode:
-            task_marker = f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}"
+            task_markers = (
+                f"{SENTINEL_START_PREFIX}{tid}{SENTINEL_SUFFIX}",
+                f"{SENTINEL_DONE_PREFIX}{tid}{SENTINEL_SUFFIX}",
+            )
         elif len(sent_collapsed) >= 24:
-            task_marker = sent_collapsed[:120]
+            task_markers = (sent_collapsed[:120],)
         else:
-            task_marker = ""
-        return candidates, own_titles, task_marker
+            task_markers = ()
+        return candidates, own_titles, task_markers
 
     def _persist_task(self, record: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
         merged = self.update_task(record["taskId"], updates, base_record=record)
@@ -1608,7 +1615,7 @@ class GeminiDesktopClient:
         record: dict[str, Any],
         *,
         candidates: list[str],
-        task_marker: str,
+        task_marker: tuple[str, ...],
     ) -> tuple[bool, str, dict[str, Any] | None, list[str]]:
         if not task_marker:
             return False, "conversation_not_found", None, candidates
@@ -1619,7 +1626,8 @@ class GeminiDesktopClient:
             if not ok_try:
                 continue
             cand_probe = drv.poll_conversation(pid)
-            if task_marker in " ".join(str(cand_probe.get("text") or "").split()):
+            body = " ".join(str(cand_probe.get("text") or "").split())
+            if any(marker and marker in body for marker in task_marker):
                 resolved = opened_title or recent
                 self.save_alias_safe(str(record.get("requestedChat") or record["chat"]), resolved)
                 return True, reason_try, cand_probe, [resolved, *candidates]
@@ -1633,7 +1641,7 @@ class GeminiDesktopClient:
         *,
         candidates: list[str],
         own_titles: list[str],
-        task_marker: str,
+        task_marker: tuple[str, ...],
         sidebar_ok: bool,
         sidebar_titles: set[str],
         current_win_title: str,
@@ -1783,7 +1791,7 @@ class GeminiDesktopClient:
         poll: dict[str, Any],
         *,
         candidates: list[str],
-        task_marker: str,
+        task_marker: tuple[str, ...],
         seen_titles: list[str],
         max_bytes: int,
         max_lines: int,
@@ -1791,7 +1799,7 @@ class GeminiDesktopClient:
         active_now = str(poll.get("window_title") or "")
         matched = any(titles_match(t, active_now) for t in candidates)
         body_text = " ".join(str(poll.get("text") or "").split())
-        if not matched and not (task_marker and task_marker in body_text):
+        if not matched and not any(m and m in body_text for m in task_marker):
             return self._record_lookup_failure(record, f"title_mismatch:{active_now or '(empty)'}", seen_titles)
         self._sync_observed_chat_title(record, active_now)
         if poll.get("confirmation_card"):

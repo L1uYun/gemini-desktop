@@ -895,6 +895,13 @@ class TestTitleAddressing(unittest.TestCase):
         self.assertFalse(
             gd.GeminiDesktopClient._title_has_exact_task_marker(prefix_collisions[1], "audit")
         )
+        for truncated in (
+            "[CLI Auto-Dispatch] taskId=audit…",
+            "[CLI Auto-Dispatch] taskId=audit⋯",
+        ):
+            self.assertFalse(
+                gd.GeminiDesktopClient._title_has_exact_task_marker(truncated, "audit")
+            )
 
     def test_restore_front_after_show_returns_focus_immediately(self) -> None:
         """File > Open App may restore the window, but the previous app must come back at once."""
@@ -3317,6 +3324,37 @@ class TestR16Regressions(_StateTestCase):
         self.assertIsNone(out.get("reply"))
         self.assertIsNotNone(out.get("lastLookupError"))
 
+    def test_done_sentinel_alone_confirms_the_task_chat(self) -> None:
+        drv = FakeAXDriver()
+        drv.conversations = [{"title": "Renamed Chat", "pinned": False, "badge": None}]
+        drv.active_title = "Other"
+        tid = "20261129-180002-r16done"
+        done = f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}"
+        drv.poll_states["Renamed Chat"] = [
+            {
+                "has_window": True,
+                "window_title": "Renamed Chat",
+                "busy": False,
+                "confirmation_card": None,
+                "has_copy_button": True,
+                "chunks": [done],
+                "text": done,
+                "truncated": False,
+            }
+        ]
+        client = self._client(drv)
+        markers = (
+            f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}",
+            done,
+        )
+        ok, actual, _reason, probe = client._open_task_chat(
+            drv, 1, ["Renamed Chat"], markers, []
+        )
+        self.assertTrue(ok)
+        self.assertEqual(actual, "Renamed Chat")
+        self.assertIsNotNone(probe)
+        self.assertEqual(drv.active_title, "Renamed Chat")
+
     def test_unrelated_text_field_is_never_used_for_search(self) -> None:
         stub = _NoSearchUiStub()
         result = stub._open_via_search(1, 2, 3, "Target Chat")
@@ -3417,7 +3455,7 @@ class TestR17Regressions(_StateTestCase):
 
         drv.open_conversation = open_conv  # type: ignore[assignment]
         client = self._client(drv)
-        ok, _, reason, _ = client._open_task_chat(drv, 4242, ["A", "B"], "tid", [])
+        ok, _, reason, _ = client._open_task_chat(drv, 4242, ["A", "B"], (), [])
         self.assertFalse(ok)
         self.assertEqual(reason, "ambiguous_title")
         self.assertEqual(calls, ["A"])
@@ -3637,7 +3675,7 @@ class TestR18Regressions(_StateTestCase):
                 record,
                 candidates=["Daily Review"],
                 own_titles=["Daily Review"],
-                task_marker=tid,
+                task_marker=(tid,),
                 sidebar_ok=True,
                 sidebar_titles={"Daily Review"},
                 current_win_title="Daily Review",
@@ -3665,7 +3703,7 @@ class TestR18Regressions(_StateTestCase):
                 record,
                 candidates=["Daily Review"],
                 own_titles=["Daily Review"],
-                task_marker=tid,
+                task_marker=(tid,),
                 sidebar_ok=True,
                 sidebar_titles={"Daily Review"},
                 current_win_title="Daily Review",
@@ -3945,18 +3983,23 @@ class TestR29Architecture(_StateTestCase):
         cands, own, marker = client._task_match_context(framed)
         self.assertEqual(cands, ["Old Alias", "Logical"])
         self.assertEqual(own, [])
+        tid = "20261129-120000-abc123"
         self.assertEqual(
-            marker, f"{gd.SENTINEL_START_PREFIX}20261129-120000-abc123{gd.SENTINEL_SUFFIX}"
+            marker,
+            (
+                f"{gd.SENTINEL_START_PREFIX}{tid}{gd.SENTINEL_SUFFIX}",
+                f"{gd.SENTINEL_DONE_PREFIX}{tid}{gd.SENTINEL_SUFFIX}",
+            ),
         )
 
         raw_short = self._record("t1", "Logical", rawMode=True, sentMessage="hi")
         _, _, marker_short = client._task_match_context(raw_short)
-        self.assertEqual(marker_short, "")
+        self.assertEqual(marker_short, ())
 
         long_msg = "Please audit the state machine carefully and report every finding."
         raw_long = self._record("t2", "Logical", rawMode=True, sentMessage=long_msg)
         _, _, marker_long = client._task_match_context(raw_long)
-        self.assertEqual(marker_long, long_msg)
+        self.assertEqual(marker_long, (long_msg,))
 
 
 class TestR29RenameRegressions(unittest.TestCase):
