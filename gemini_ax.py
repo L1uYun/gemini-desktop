@@ -2027,6 +2027,10 @@ class MacOSAXBridge:
             if not win:
                 return False, "no_main_window"
             try:
+                # Another task may start generating between dispatch's busy check and this
+                # send; pressing a disabled send button would only leave the text behind.
+                if self._has_stop_button(win):
+                    return False, "chat_busy"
                 ta = self._find_composer(win)
                 if ta is None:
                     return False, "composer_not_found"
@@ -2832,7 +2836,14 @@ class MacOSAXBridge:
                     title_l = title.strip().lower()
                     if ident == "copy-button" or desc_l in ("拷贝", "copy", "copy response") or title_l in ("拷贝", "copy", "copy response"):
                         has_copy = True
-                    elif ident == "copy-button-copy-button" or ident.startswith("code-widget-"):
+                    elif (
+                        ident == "copy-button-copy-button"
+                        or ident.startswith("code-widget-")
+                        # Long replies with several widgets expose one button whose
+                        # identifier is the whole nested chain
+                        # (copy-button-...-code-widget-...); its value is the reply text.
+                        or "code-widget" in ident
+                    ):
                         extract_text = True
                 elif role == "AXHeading":
                     if not self._is_thinking_summary_heading(el, ident):

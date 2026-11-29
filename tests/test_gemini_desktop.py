@@ -3930,3 +3930,48 @@ class TestR22Architecture(unittest.TestCase):
         age = gd.iso_age_seconds(gd.now_iso())
         self.assertIsNotNone(age)
         self.assertGreaterEqual(age, 0)
+
+
+class TestR24Regressions(unittest.TestCase):
+    """Long replies can arrive as one composite code-widget button, and a submit racing a
+    busy app must report chat_busy instead of leaving the prompt in the composer."""
+
+    def _bridge(self):
+        import gemini_ax
+
+        return gemini_ax.MacOSAXBridge.__new__(gemini_ax.MacOSAXBridge)
+
+    def test_composite_code_widget_button_is_extracted(self) -> None:
+        bridge = self._bridge()
+        bridge.cf = types.SimpleNamespace(CFRelease=lambda _ref: None)
+        attrs = {
+            (2, "AXTitle"): "Chat",
+            (10, "AXRole"): "AXStaticText",
+            (10, "AXValue"): "PROMPT",
+            (11, "AXRole"): "AXButton",
+            (11, "AXIdentifier"): "copy-button-copy-button-code-widget-download-button-code-widget",
+            (11, "AXValue"): "short value",
+            (11, "AXDescription"): "FULL REPLY TEXT",
+        }
+        bridge._get_str = lambda el, name: attrs.get((el, name), "")  # type: ignore[method-assign]
+        bridge._app_el = lambda pid: 1  # type: ignore[method-assign]
+        bridge._find_main_window = lambda app: 2  # type: ignore[method-assign]
+        bridge._is_stop_element = lambda el, role: False  # type: ignore[method-assign]
+        bridge._walk = lambda root, visitor, **kwargs: (  # type: ignore[method-assign]
+            visitor(10, "AXStaticText"),
+            visitor(11, "AXButton"),
+            False,
+        )[-1]
+        poll = bridge.poll_conversation(1)
+        self.assertIn("PROMPT", poll["chunks"])
+        self.assertIn("FULL REPLY TEXT", poll["chunks"])
+
+    def test_submit_while_busy_reports_chat_busy(self) -> None:
+        bridge = self._bridge()
+        bridge.cf = types.SimpleNamespace(CFRelease=lambda _ref: None)
+        bridge._app_el = lambda pid: 1  # type: ignore[method-assign]
+        bridge._find_main_window = lambda app: 2  # type: ignore[method-assign]
+        bridge._has_stop_button = lambda win: True  # type: ignore[method-assign]
+        ok, reason = bridge.write_prompt_and_submit(1, "hello")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "chat_busy")

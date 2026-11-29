@@ -74,9 +74,9 @@ bash scripts/install.sh
 | --- | --- | --- |
 | `0` | 成功（拿到回复，或异步提交成功） | 读 `reply` 或 `taskId` |
 | `1` | 等待超时，或单次 `poll` 时任务仍在生成 | **不要重发**，用 `poll <taskId> --wait` 续接。若结果里带 `lastLookupError`：`conversation_not_found` 类说明找不到对话；`ax_tree_truncated` 说明对话太长、界面树仍被截断，当前无法可靠判断完成，建议换一个新对话继续 |
-| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题。窗口被隐藏或不是全尺寸时返回 `app_hidden` / `app_not_full_view`，CLI 不会把窗口唤出来；先让 Gemini 窗口出现再重试。窗口被关闭时会自动恢复并尝试还焦点（受系统协作激活限制，best-effort）。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可 |
+| `2` | 参数错误或环境未就绪 | 按 `error` 字段修：补辅助功能权限、亮屏、拉起 Gemini、核对对话标题。窗口被隐藏或不是全尺寸时返回 `app_hidden` / `app_not_full_view`，CLI 不会把窗口唤出来；先让 Gemini 窗口出现再重试。窗口被关闭时会自动恢复并尝试还焦点（受系统协作激活限制，best-effort）。`fresh_chat_lost` 表示新建对话在发送前被其它进程切走，已中止发送以避免串聊，直接重试即可。若 `doctor` 显示 running 但窗口一直缺失、Gemini 主进程接近 100% CPU，是应用本身卡死：退出并重开 Gemini 再试 |
 | `3` | Gemini 弹了人工确认卡或澄清提问卡 | 在 Gemini 里选完提交，再 `poll <taskId> --wait` 接回结果；或一开始加 `--wait-attention` |
-| `4` | 目标对话正在生成 | 只有加 `--fail-if-busy` 时才立即返回；默认会先等最多 60 秒 |
+| `4` | 目标对话正在生成 | 只有加 `--fail-if-busy` 时才立即返回；默认会先等最多 60 秒。提交瞬间发现应用正在生成（例如另一个会话刚抢先发送）也会返回 `chat_busy` |
 
 ## 关键机制
 
@@ -202,7 +202,7 @@ Gemini 的「文件夹」列表里（`gemini-desktop folders` 可查）。
 ## 开发
 
 ```bash
-./scripts/check.sh    # 183 项离线单测，不碰真实 Gemini
+./scripts/check.sh    # 185 项离线单测，不碰真实 Gemini
 ```
 
 仓库自带 `.githooks/pre-commit`，提交前会自动跑同一套检查。

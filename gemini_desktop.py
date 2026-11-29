@@ -1797,7 +1797,11 @@ class GeminiDesktopClient:
                             )
                             ok_sub, sub_reason = drv.write_prompt_and_submit(pid, prompt_to_send)
                             if not ok_sub:
-                                raise GeminiCLIError(sub_reason, f"Failed to submit prompt to '{chat_title}': {sub_reason}")
+                                raise GeminiCLIError(
+                                    sub_reason,
+                                    f"Failed to submit prompt to '{chat_title}': {sub_reason}",
+                                    exit_code=EXIT_BUSY if sub_reason == "chat_busy" else EXIT_ERROR,
+                                )
                             if fresh_chat:
                                 # Record the auto-generated title now so later polls can find the chat.
                                 named = drv.wait_for_chat_title(pid, timeout_s=3.0)
