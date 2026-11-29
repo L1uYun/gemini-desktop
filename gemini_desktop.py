@@ -1857,6 +1857,55 @@ class GeminiDesktopClient:
             atomic_write_json(self.task_file(tid), record)
             return record
 
+    def _scan_recent_sidebar(
+        self, drv: Any, pid: int
+    ) -> tuple[list[tuple[str, Any]], list[str], set[str], bool, str]:
+        """Read the recent sidebar window, falling back to the Chats menu in Task mode.
+
+        Only the top rows are read: a full scan costs ~15s on large accounts and an
+        in-flight task is always near the top.
+        """
+        observed_rows: list[tuple[str, Any]] = []
+        seen_titles: list[str] = []
+        sidebar_titles: set[str] = set()
+        sidebar_ok = False
+        current_win_title = ""
+        try:
+            with self.ui_guard(drv, pid):
+                conv_info = drv.list_conversations(pid, include_menubar=False, max_sidebar=40)
+            sidebar_ok = True
+            current_win_title = str(conv_info.get("currentTitle") or "")
+            for c in conv_info.get("conversations", []):
+                if not isinstance(c, dict):
+                    continue
+                t = c.get("title")
+                if isinstance(t, str) and t:
+                    sidebar_titles.add(t)
+                    if len(seen_titles) < 10:
+                        seen_titles.append(t)
+                    observed_rows.append((t, c.get("badge")))
+
+            # Task mode hides the sidebar entirely, so the only visible listing is the Chats
+            # menu (recent titles). Without this fallback every lookup degrades to comparing
+            # Gemini's rewritten title against the stale one recorded at dispatch.
+            if not sidebar_titles:
+                with self.ui_guard(drv, pid):
+                    mb_info = drv.list_conversations(pid, include_menubar=True, max_sidebar=0)
+                for c in mb_info.get("conversations", []):
+                    if not isinstance(c, dict):
+                        continue
+                    t = c.get("title")
+                    if isinstance(t, str) and t and t not in sidebar_titles:
+                        sidebar_titles.add(t)
+                        if len(seen_titles) < 10 and t not in seen_titles:
+                            seen_titles.append(t)
+                        observed_rows.append((t, c.get("badge")))
+        except Exception:
+            # A failed sidebar read must not abort the AX fallback; it only means no badge
+            # or title hints from the list.
+            observed_rows.clear()
+        return observed_rows, seen_titles, sidebar_titles, sidebar_ok, current_win_title
+
     def check_task_once(
         self,
         record: dict[str, Any],
@@ -1963,50 +2012,14 @@ class GeminiDesktopClient:
         # 2. Lightweight sidebar check first (only the recent window: a full 700+ row scan
         #    costs 15s, and an in-flight task is always near the top of the sidebar).
         badge: str | None = None
-        observed_rows: list[tuple[str, Any]] = []
-        seen_titles: list[str] = []
-        sidebar_titles: set[str] = set()
-        sidebar_ok = False
-        current_win_title = ""
+        observed_rows, seen_titles, sidebar_titles, sidebar_ok, current_win_title = (
+            self._scan_recent_sidebar(drv, pid)
+        )
 
         def _title_is_candidate(title: str) -> bool:
             return bool(title) and any(
                 gemini_ax.titles_match(c, title) for c in candidates
             )
-
-        try:
-            with self.ui_guard(drv, pid):
-                conv_info = drv.list_conversations(pid, include_menubar=False, max_sidebar=40)
-            sidebar_ok = True
-            current_win_title = str(conv_info.get("currentTitle") or "")
-            for c in conv_info.get("conversations", []):
-                if not isinstance(c, dict):
-                    continue
-                t = c.get("title")
-                if isinstance(t, str) and t:
-                    sidebar_titles.add(t)
-                    if len(seen_titles) < 10:
-                        seen_titles.append(t)
-                    observed_rows.append((t, c.get("badge")))
-
-            # Task mode hides the sidebar entirely, so the only visible listing is the Chats
-            # menu (recent titles). Without this fallback every lookup degrades to comparing
-            # Gemini's rewritten title against the stale one recorded at dispatch.
-            if not sidebar_titles:
-                with self.ui_guard(drv, pid):
-                    mb_info = drv.list_conversations(pid, include_menubar=True, max_sidebar=0)
-                for c in mb_info.get("conversations", []):
-                    if not isinstance(c, dict):
-                        continue
-                    t = c.get("title")
-                    if isinstance(t, str) and t and t not in sidebar_titles:
-                        sidebar_titles.add(t)
-                        if len(seen_titles) < 10 and t not in seen_titles:
-                            seen_titles.append(t)
-                        observed_rows.append((t, c.get("badge")))
-        except Exception:
-            badge = None
-            observed_rows.clear()
 
         # A title carrying the taskId survives Gemini's rewrites; try it before any alias.
         tid_titles = self._titles_containing_task_id(sorted(sidebar_titles), tid)
