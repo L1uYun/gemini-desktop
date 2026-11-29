@@ -248,7 +248,6 @@ class TitleMatch:
 class AddressingPolicy:
     name: str
     fast_rows: int | None = None
-    deep: bool = False
     allow_stem_exact: bool = False
     press_timeout_s: float = 0.8
 

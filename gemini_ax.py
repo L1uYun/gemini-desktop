@@ -46,8 +46,7 @@ from gemini_protocol import (  # noqa: E402, F401
 
 T = TypeVar("T")
 
-SIDEBAR_FAST_POLICY = AddressingPolicy("sidebar", fast_rows=80, deep=False)
-SIDEBAR_DEEP_POLICY = AddressingPolicy("sidebar", fast_rows=80, deep=True)
+SIDEBAR_POLICY = AddressingPolicy("sidebar", fast_rows=80)
 MENUBAR_POLICY = AddressingPolicy("menubar")
 SEARCH_POLICY = AddressingPolicy("search", allow_stem_exact=True)
 
@@ -748,7 +747,7 @@ class MacOSAXBridge:
             time.sleep(0.05)
         return None
 
-    def _row_primary_button(self, row_el: int, arr_tid: int) -> int | None:
+    def _row_primary_button(self, row_el: int) -> int | None:
         """Fast 2-level direct child lookup for a sidebar row's AXButton."""
         with self._cf_scope(self._copy_attr(row_el, "AXChildren")) as ch1:
             items1 = self._cf_array(ch1, limit=1)
@@ -779,7 +778,6 @@ class MacOSAXBridge:
         results: list[tuple[int, dict[str, Any]]] = []
         handed_off = False
         seen_filter = start_row > 12
-        arr_tid = self.cf.CFArrayGetTypeID()
         try:
             all_rows = self._cf_array(rows_ref)
             first_row = max(0, start_row)
@@ -799,7 +797,7 @@ class MacOSAXBridge:
                         self.cf.CFRelease(has_filter)
                         seen_filter = True
                         continue
-                btn = self._row_primary_button(row, arr_tid)
+                btn = self._row_primary_button(row)
                 if btn is None:
                     continue
                 desc = self._get_str(btn, "AXDescription").strip()
@@ -841,6 +839,7 @@ class MacOSAXBridge:
                     return []
                 items: list[tuple[int, str]] = []
                 seen: set[str] = set()
+                handed_off = False
 
                 def _collect(el: int, role: str) -> bool:
                     if role == "AXMenuItem":
@@ -854,8 +853,13 @@ class MacOSAXBridge:
                                 items.append((el, title))
                     return False
 
-                self._walk(chat_menu, _collect, skip_outline=False, max_depth=4, max_nodes=max_nodes)
-                return items
+                try:
+                    self._walk(chat_menu, _collect, skip_outline=False, max_depth=4, max_nodes=max_nodes)
+                    handed_off = True
+                    return items
+                finally:
+                    if not handed_off and retain:
+                        self._release_all(el for el, _ in items)
 
     def _list_menubar_conversations(self, app_el: int) -> list[str]:
         return [title for _, title in self._collect_menubar_items(app_el, retain=False, max_nodes=100)]
@@ -957,36 +961,36 @@ class MacOSAXBridge:
     def _reconcile_unpressed_deep(
         self, pid: int, deep_items: list[tuple[int, str]], target: str, fast_res: str
     ) -> str:
-        probe_res, probe_match = self._resolve_and_press(pid, deep_items, target, SIDEBAR_DEEP_POLICY, press=False)
+        probe_res, probe_match = self._resolve_and_press(pid, deep_items, target, SIDEBAR_POLICY, press=False)
         if target.endswith(("…", "...")):
             return "ambiguous" if (probe_res or probe_match.has_any) else ""
         if fast_res == "exact_unpressed":
             return "ambiguous" if probe_match.exact else ""
         if probe_match.exact and not probe_match.ambiguous:
-            deep_res, _ = self._resolve_and_press(pid, deep_items, target, SIDEBAR_DEEP_POLICY)
+            deep_res, _ = self._resolve_and_press(pid, deep_items, target, SIDEBAR_POLICY)
             return deep_res if deep_res in ("ambiguous", "sidebar", "sidebar_ellipsis") else ""
         return "ambiguous" if (probe_res or probe_match.has_any) else ""
 
     def _open_via_sidebar(self, pid: int, outline: int, target: str, *, deep: bool) -> str:
         """Fast 80-row scan, then the deep resume pass beyond row 80 when requested."""
         fast_btns = self._iter_sidebar_buttons(
-            outline, max_items=SIDEBAR_FAST_POLICY.fast_rows, max_rows=SIDEBAR_FAST_POLICY.fast_rows
+            outline, max_items=SIDEBAR_POLICY.fast_rows, max_rows=SIDEBAR_POLICY.fast_rows
         )
         try:
             fast_res, _ = self._resolve_and_press(
-                pid, [(b, p["title"]) for b, p in fast_btns], target, SIDEBAR_FAST_POLICY
+                pid, [(b, p["title"]) for b, p in fast_btns], target, SIDEBAR_POLICY
             )
         finally:
             self._release_all(b for b, _ in fast_btns)
         terminal = ("ambiguous", "sidebar", "sidebar_ellipsis")
         if fast_res in terminal or not deep:
             return fast_res if fast_res in terminal else ""
-        deep_btns = self._iter_sidebar_buttons(outline, max_items=None, start_row=SIDEBAR_DEEP_POLICY.fast_rows or 80)
+        deep_btns = self._iter_sidebar_buttons(outline, max_items=None, start_row=SIDEBAR_POLICY.fast_rows or 80)
         try:
             deep_items = [(b, p["title"]) for b, p in deep_btns]
             if fast_res in ("exact_unpressed", "ellipsis_unpressed"):
                 return self._reconcile_unpressed_deep(pid, deep_items, target, fast_res)
-            deep_res, _ = self._resolve_and_press(pid, deep_items, target, SIDEBAR_DEEP_POLICY)
+            deep_res, _ = self._resolve_and_press(pid, deep_items, target, SIDEBAR_POLICY)
             return deep_res if deep_res in terminal else ""
         finally:
             self._release_all(b for b, _ in deep_btns)
@@ -1018,35 +1022,38 @@ class MacOSAXBridge:
         )
 
     def _collect_search_candidates(
-        self, roots: list[int], *, require_identifier: bool = True
+        self, roots: list[int], target: str, *, require_identifier: bool = True
     ) -> list[tuple[int, str]]:
-        """Collect CFEqual-deduplicated retained (el, clean_title) search rows."""
-        items: list[tuple[int, str]] = []
-        handed_off = False
+        """Collect retained rows from the first root that actually contains a target match."""
+        for root in roots:
+            items: list[tuple[int, str]] = []
+            handed_off = False
 
-        def _collect(el: int, role: str) -> bool:
-            if require_identifier:
-                if not self._get_str(el, "AXIdentifier").startswith("gemini_search_row_"):
+            def _collect(el: int, role: str) -> bool:
+                if require_identifier:
+                    if not self._get_str(el, "AXIdentifier").startswith("gemini_search_row_"):
+                        return False
+                elif role not in ("AXButton", "AXRow", "AXMenuItem"):
                     return False
-            elif role not in ("AXButton", "AXRow", "AXMenuItem"):
+                raw = self._get_str(el, "AXDescription").strip() or self._get_str(el, "AXTitle").strip()
+                desc = strip_search_time_suffix(raw) if raw else ""
+                if desc and not any(self.cf.CFEqual(el, other) for other, _ in items):
+                    self.cf.CFRetain(el)
+                    items.append((el, desc))
                 return False
-            raw = self._get_str(el, "AXDescription").strip() or self._get_str(el, "AXTitle").strip()
-            desc = strip_search_time_suffix(raw) if raw else ""
-            if desc and not any(self.cf.CFEqual(el, other) for other, _ in items):
-                self.cf.CFRetain(el)
-                items.append((el, desc))
-            return False
 
-        try:
-            for root in roots:
+            try:
                 self._walk(root, _collect, skip_outline=False, max_depth=14, max_nodes=900)
-                if items:
-                    break
-            handed_off = True
-            return items
-        finally:
-            if not handed_off:
-                self._release_all(el for el, _ in items)
+                match = classify_title_hits(
+                    items, target, allow_stem_exact=SEARCH_POLICY.allow_stem_exact
+                )
+                if match.has_any:
+                    handed_off = True
+                    return items
+            finally:
+                if not handed_off:
+                    self._release_all(el for el, _ in items)
+        return []
 
     def _close_search_overlay(self, app_el: int, win_el: int, field: int) -> bool:
         """Dismiss the search overlay and verify it is gone."""
@@ -1133,7 +1140,7 @@ class MacOSAXBridge:
             while time.monotonic() < deadline:
                 with self._cf_scope(self._copy_attr(app_el, "AXWindows")) as wins_ref:
                     roots = [*self._cf_array(wins_ref), win_el]
-                    candidates = self._collect_search_candidates(roots, require_identifier=True)
+                    candidates = self._collect_search_candidates(roots, target_title, require_identifier=True)
                 try:
                     res, _ = self._resolve_and_press(pid, candidates, target_title, SEARCH_POLICY)
                 finally:
@@ -1143,7 +1150,7 @@ class MacOSAXBridge:
                 if not res:
                     with self._cf_scope(self._search_overlay_root(field)) as overlay:
                         if overlay is not None:
-                            fb = self._collect_search_candidates([overlay], require_identifier=False)
+                            fb = self._collect_search_candidates([overlay], target_title, require_identifier=False)
                             try:
                                 res, _ = self._resolve_and_press(pid, fb, target_title, SEARCH_POLICY)
                             finally:

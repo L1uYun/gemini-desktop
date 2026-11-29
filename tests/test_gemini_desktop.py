@@ -2381,8 +2381,12 @@ class _SearchRowStub(gd.gemini_ax.MacOSAXBridge):
     def _pick_search_row(
         self, roots: list[int], target_title: str, *, require_identifier: bool = True
     ) -> tuple[int | None, bool]:
-        items = self._collect_search_candidates(roots, require_identifier=require_identifier)
-        match = gd.gemini_ax.classify_title_hits(items, target_title, allow_stem_exact=True)
+        items = self._collect_search_candidates(
+            roots, target_title, require_identifier=require_identifier
+        )
+        _result, match = self._resolve_and_press(
+            1, items, target_title, gd.gemini_ax.SEARCH_POLICY, press=False
+        )
         hit = match.unique_hit
         keep = hit.element if hit is not None else None
         self._release_all(el for el, _ in items if el != keep)
@@ -2725,6 +2729,26 @@ class TestR10Regressions(_StateTestCase):
         self.assertEqual(hit, 2)
         self.assertFalse(ambiguous)
         self.assertEqual(stub.released, [])
+
+    def test_search_candidates_continue_past_a_root_with_unrelated_rows(self) -> None:
+        stub = _SearchRowStub(
+            [
+                (1, "gemini_search_row_1", "Unrelated"),
+                (2, "gemini_search_row_2", "Target"),
+            ]
+        )
+        per_root = {9: [(1, "gemini_search_row_1", "Unrelated")],
+                    10: [(2, "gemini_search_row_2", "Target")]}
+
+        def walk(root, visitor, **_kwargs):
+            for el, _ident, _desc in per_root.get(root, []):
+                visitor(el, "AXButton")
+            return False
+
+        stub._walk = walk  # type: ignore[method-assign]
+        items = stub._collect_search_candidates([9, 10], "Target")
+        self.assertEqual([title for _, title in items], ["Target"])
+        self.assertEqual(stub.released, [1], "unrelated rows from the first root must be released")
 
     def test_model_cycle_returns_zero_steps_when_already_on_target(self) -> None:
         drv = FakeAXDriver()
@@ -3486,6 +3510,20 @@ class TestR18Regressions(_StateTestCase):
         drv.menubar_titles = ["Recent A", "Recent B"]
         client = self._client(drv)
         self.assertEqual(client._recent_chat_titles(drv, 1, limit=2), ["Recent A", "Recent B"])
+
+    def test_scan_recent_sidebar_degrades_on_unexpected_driver_error(self) -> None:
+        class RaisingDriver(FakeAXDriver):
+            def list_conversations(self, *_args, **_kwargs):
+                raise ValueError("unexpected driver failure")
+
+        drv = RaisingDriver()
+        client = self._client(drv)
+        rows, seen, titles, ok, title = client._scan_recent_sidebar(drv, 1)
+        self.assertEqual(rows, [])
+        self.assertEqual(seen, [])
+        self.assertEqual(titles, set())
+        self.assertFalse(ok)
+        self.assertEqual(title, "")
 
 
 class TestR19Regressions(_StateTestCase):

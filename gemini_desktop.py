@@ -1423,7 +1423,9 @@ class GeminiDesktopClient:
                     if len(seen_titles) < 10 and t not in seen_titles:
                         seen_titles.append(t)
                     observed_rows.append((t, c.get("badge")))
-        except (OSError, RuntimeError, AttributeError, TypeError):
+        except Exception:
+            # This read only supplies optional badge/title hints. Any AX/ctypes failure
+            # (including ctypes.ArgumentError) must degrade to the normal poll path.
             observed_rows.clear()
         return observed_rows, seen_titles, sidebar_titles, sidebar_ok, current_win_title
 
@@ -1933,9 +1935,11 @@ def read_gemini_app_info() -> dict[str, Any]:
         if info_plist.exists():
             version = None
             try:
-                version = plistlib.loads(info_plist.read_bytes()).get("CFBundleShortVersionString")
+                plist = plistlib.loads(info_plist.read_bytes())
             except (OSError, plistlib.InvalidFileException, ValueError, KeyError):
-                pass
+                plist = None
+            if isinstance(plist, dict):
+                version = plist.get("CFBundleShortVersionString")
             return {"installed": True, "path": str(app_path), "version": version}
     return {"installed": False, "path": None, "version": None}
 
@@ -1947,10 +1951,9 @@ def cmd_doctor(client: GeminiDesktopClient, as_json: bool) -> int:
     tcc_py = resolve_tcc_python()
     win_title = None
     if probes.get("axTrusted") and probes.get("geminiPid"):
-        try:
-            win_title = client.ax().get_window_title(int(probes["geminiPid"]))
-        except (GeminiCLIError, OSError, RuntimeError, AttributeError):
-            win_title = None
+        win_title = gemini_ax._ax_best_effort(
+            lambda: client.ax().get_window_title(int(probes["geminiPid"])), None
+        )
     ready = bool(
         app_info["installed"] and probes.get("geminiRunning")
         and probes.get("axTrusted") and not probes.get("screenLocked")
