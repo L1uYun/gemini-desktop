@@ -3951,6 +3951,45 @@ class TestR24Regressions(unittest.TestCase):
         self.assertEqual(reason, "chat_busy")
 
 
+class TestComposerWriteIsSingle(unittest.TestCase):
+    """A double AXValue write (clear + set) spins Gemini's SwiftUI accessibility graph;
+    the prompt must be written in exactly one set."""
+
+    def test_prompt_is_written_once_without_clearing(self) -> None:
+        import contextlib
+
+        import gemini_ax
+
+        bridge = gemini_ax.MacOSAXBridge.__new__(gemini_ax.MacOSAXBridge)
+        bridge.cf = types.SimpleNamespace(CFRelease=lambda _ref: None)
+        prompt = "Reply with exactly: OK"
+        sets: list[tuple[int, str, str]] = []
+        state = {"sent": False}
+
+        @contextlib.contextmanager
+        def app_window(_pid):
+            yield 1, 2
+
+        @contextlib.contextmanager
+        def scope(ref):
+            yield ref
+
+        bridge._app_window = app_window  # type: ignore[method-assign]
+        bridge._cf_scope = scope  # type: ignore[method-assign]
+        bridge._has_stop_button = lambda _win: False  # type: ignore[method-assign]
+        bridge._find_composer = lambda _win: 10  # type: ignore[method-assign]
+        bridge._set_str_attr = lambda el, name, value: (sets.append((el, name, value)), 0)[1]  # type: ignore[method-assign]
+        bridge._get_str = lambda _el, name: "" if state["sent"] else (prompt if name == "AXValue" else "")  # type: ignore[method-assign]
+        bridge._press_send_button = lambda _win: (state.__setitem__("sent", True), True)[1]  # type: ignore[method-assign]
+
+        with patch.object(gemini_ax.time, "sleep", lambda _s: None):
+            ok, reason = bridge.write_prompt_and_submit(1, prompt)
+
+        self.assertTrue(ok)
+        self.assertEqual(reason, "submitted_composer_cleared")
+        self.assertEqual(sets, [(10, "AXValue", prompt)])
+
+
 class TestR29Architecture(_StateTestCase):
     """Coverage for the extracted gemini_protocol module and refactored internals."""
 

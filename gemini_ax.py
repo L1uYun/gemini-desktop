@@ -1312,12 +1312,15 @@ class MacOSAXBridge:
             with self._cf_scope(self._find_composer(win)) as ta:
                 if ta is None:
                     return False, "composer_not_found"
-                self._set_str_attr(ta, "AXValue", "")
+                # Gemini 的 SwiftUI 在连续两次 AXValue 写入时会进入 accessibility 循环
+                # （清空 + 写入叠在一次 selection change 上，主线程 100% CPU）。
+                # AXValue 本身就是整段替换，只写一次。
                 if self._set_str_attr(ta, "AXValue", prompt_text) != 0:
                     return False, "ax_set_value_failed"
                 actual = self._get_str(ta, "AXValue")
                 if not actual or not actual.startswith(prompt_text[: min(len(prompt_text), 32)]):
                     return False, "ax_value_verify_failed"
+            time.sleep(0.25)  # let TextKit finish the selection update before walking for the send button
             if not self._press_send_button(win):
                 return False, "send_button_not_found_or_disabled"
             verify_deadline = time.monotonic() + 5.0
