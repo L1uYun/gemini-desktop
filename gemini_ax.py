@@ -59,16 +59,16 @@ def _ns_objc() -> dict[str, Any]:
             _NS_CACHE[key] = objc.sel_registerName(sel)
     return _NS_CACHE
 def front_pid() -> int | None:
-    def _read() -> int | None:
+    try:
         c = _ns_objc()
         app = c["send_ptr"](c["ws"], c["sel_front"])
         return int(c["send_int"](app, c["sel_pid"])) if app else None
-    return _ax_best_effort(_read, None)
-
+    except Exception:
+        return None
 class _ProcessSerialNumber(ctypes.Structure):
     _fields_ = [("high", ctypes.c_uint32), ("low", ctypes.c_uint32)]
 def _force_front_pid(pid: int) -> bool:
-    def _call() -> bool:
+    try:
         _, ax, _ = _load_frameworks()
         if not hasattr(ax, "GetProcessForPID"):
             return False
@@ -80,7 +80,8 @@ def _force_front_pid(pid: int) -> bool:
         fn = sky._SLPSSetFrontProcessWithOptions
         fn.argtypes, fn.restype = [ctypes.POINTER(_ProcessSerialNumber), ctypes.c_uint32, ctypes.c_uint32], ctypes.c_int32
         return int(fn(ctypes.byref(psn), 0, 0x100)) == 0
-    return _ax_best_effort(_call, False)
+    except Exception:
+        return False
 def _cfstr_to_py(cf: Any, ref: int) -> str:
     if cf.CFGetTypeID(ref) != cf.CFStringGetTypeID():
         return ""
@@ -88,12 +89,13 @@ def _cfstr_to_py(cf: Any, ref: int) -> str:
     buf = ctypes.create_string_buffer(cap)
     return buf.value.decode("utf-8", errors="replace") if cf.CFStringGetCString(ref, buf, cap, 0x08000100) else ""
 def _bundle_id_for_pid(pid: int) -> str | None:
-    def _read() -> str | None:
+    try:
         c = _ns_objc()
         app = c["send_ptr_int"](c["cls_running"], c["sel_by_pid"], int(pid))
         raw = c["send_ptr"](app, c["sel_bundle_id"]) if app else None
         return (_cfstr_to_py(_load_frameworks()[0], int(raw)) or None) if raw else None
-    return _ax_best_effort(_read, None)
+    except Exception:
+        return None
 def activate_pid(pid: int, settle_s: float = 0.25) -> bool:
     pid = int(pid)
     wait_front = lambda s: bool(_wait_until(lambda: front_pid() == pid, max(0.02, s), 0.01))
@@ -135,18 +137,15 @@ def is_screen_locked() -> bool:
         cf, _, cg = _load_frameworks()
         if cg is None or not hasattr(cg, "CGSessionCopyCurrentDictionary") or not (d := cg.CGSessionCopyCurrentDictionary()):
             return False
-        k = None
+        k = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100)
         try:
-            k = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100)
             if not (val := cf.CFDictionaryGetValue(d, k) if k else None):
                 return False
             tid = cf.CFGetTypeID(val)
             if tid == cf.CFBooleanGetTypeID():
                 return bool(cf.CFBooleanGetValue(val))
-            if tid == cf.CFNumberGetTypeID():
-                num = ctypes.c_int(0)
-                return bool(cf.CFNumberGetValue(val, 9, ctypes.byref(num)) and num.value != 0)
-            return False
+            num = ctypes.c_int(0)
+            return bool(tid == cf.CFNumberGetTypeID() and cf.CFNumberGetValue(val, 9, ctypes.byref(num)) and num.value != 0)
         finally:
             if k:
                 cf.CFRelease(k)
@@ -157,11 +156,7 @@ def find_gemini_pid() -> int | None:
         return None
     def _run() -> int | None:
         p = subprocess.run(["/usr/bin/pgrep", "-x", "Gemini"], capture_output=True, text=True, timeout=3)
-        if p.returncode == 0:
-            for line in p.stdout.splitlines():
-                if (s := line.strip()).isdigit() and int(s) > 0:
-                    return int(s)
-        return None
+        return next((int(s) for ln in p.stdout.splitlines() if p.returncode == 0 and (s := ln.strip()).isdigit() and int(s) > 0), None)
     return _ax_best_effort(_run, None)
 def pick_main_window_index(candidates: list[dict[str, Any]]) -> int | None:
     best: dict[int, int] = {}
@@ -230,6 +225,12 @@ class MacOSAXBridge:
         for ref in refs:
             if ref:
                 self.cf.CFRelease(ref)
+    @contextmanager
+    def _cf_pairs(self, items: list[tuple[int, Any]]) -> Iterator[list[tuple[int, Any]]]:
+        try:
+            yield items
+        finally:
+            self._release_all(el for el, _ in items)
     def _cf_array(self, ref: int | None, limit: int | None = None) -> list[int]:
         if not ref or self.cf.CFGetTypeID(ref) != self.cf.CFArrayGetTypeID():
             return []
@@ -333,10 +334,11 @@ class MacOSAXBridge:
     def _find(self, root: int, *, role: str | tuple[str, ...] | None = None, ident: str | None = None, labels: tuple[str, ...] | None = None, lower: bool = False, skip_outline: bool = True, max_depth: int | None = None, max_nodes: int | None = None,) -> int | None:
         roles = (role,) if isinstance(role, str) else role
         return self._find_element(root, lambda el, r: (roles is None or r in roles) and (ident is None or self._get_str(el, "AXIdentifier") == ident) and (labels is None or self._has_label(el, labels, lower=lower)), skip_outline=skip_outline, max_depth=max_depth, max_nodes=max_nodes,)
-    def _press_match(self, root: int, pred: Callable[[int, str], bool], *, max_depth: int, skip_outline: bool = False, check_enabled: bool = False) -> bool:
-        with self._cf_scope(self._find_element(root, pred, skip_outline=skip_outline, max_depth=max_depth)) as el:
+    def _press_match(self, root: int, pred: Callable[[int, str], bool] | None = None, *, max_depth: int, skip_outline: bool = False, check_enabled: bool = False, best_effort: bool = False, **kw: Any) -> bool:
+        el = self._find_element(root, pred, skip_outline=skip_outline, max_depth=max_depth) if pred else self._find(root, skip_outline=skip_outline, max_depth=max_depth, **kw)
+        with self._cf_scope(el):
             if el is not None and (not check_enabled or self._get_bool(el, "AXEnabled", True)):
-                self.perform_action(el, "AXPress")
+                (self._try_action if best_effort else self.perform_action)(el, "AXPress")
                 return True
         return False
     def _collect_texts(self, root_el: int, max_depth: int = 3) -> list[str]:
@@ -415,42 +417,38 @@ class MacOSAXBridge:
                             return b
         return self._find(row_el, role="AXButton", skip_outline=False, max_depth=4)
     def _iter_sidebar_buttons(self, outline_el: int, *, max_items: int | None = None, start_row: int = 0, max_rows: int | None = None) -> list[tuple[int, dict[str, Any]]]:
-        rows_ref = self._copy_attr(outline_el, "AXRows") or self._copy_attr(outline_el, "AXChildren")
-        if not rows_ref:
-            return []
-        results: list[tuple[int, dict[str, Any]]] = []
-        seen_filter = start_row > 12
-        try:
-            all_rows = self._cf_array(rows_ref)
-            first = max(0, start_row)
-            stop = len(all_rows) if max_rows is None else min(len(all_rows), first + max(0, max_rows))
-            for i in range(first, stop):
-                if max_items is not None and len(results) >= max_items:
-                    break
-                row = all_rows[i]
-                if not seen_filter and i < 20:
-                    with self._cf_scope(self._find(row, ident="sidebar.taskFilterMenu", skip_outline=False, max_depth=4)) as flt:
-                        if flt is not None:
-                            seen_filter = True
-                            continue
-                if (btn := self._row_primary_button(row)) is None:
-                    continue
-                if not (raw := self._get_str(btn, "AXDescription").strip() or self._get_str(btn, "AXTitle").strip()):
-                    self.cf.CFRelease(btn)
-                    continue
-                parsed = parse_sidebar_row_label(raw)
-                if parsed["title"] in SIDEBAR_STATIC_LABELS or not seen_filter:
-                    if "AXShowMenu" not in self._get_actions(btn):
+        with self._cf_scope(self._copy_attr(outline_el, "AXRows") or self._copy_attr(outline_el, "AXChildren")) as rows_ref:
+            if not rows_ref:
+                return []
+            results: list[tuple[int, dict[str, Any]]] = []
+            seen_filter = start_row > 12
+            try:
+                all_rows, first = self._cf_array(rows_ref), max(0, start_row)
+                stop = len(all_rows) if max_rows is None else min(len(all_rows), first + max(0, max_rows))
+                for i, row in enumerate(all_rows[first:stop], first):
+                    if max_items is not None and len(results) >= max_items:
+                        break
+                    if not seen_filter and i < 20:
+                        with self._cf_scope(self._find(row, ident="sidebar.taskFilterMenu", skip_outline=False, max_depth=4)) as flt:
+                            if flt is not None:
+                                seen_filter = True
+                                continue
+                    if (btn := self._row_primary_button(row)) is None:
+                        continue
+                    if not (raw := self._get_str(btn, "AXDescription").strip() or self._get_str(btn, "AXTitle").strip()):
                         self.cf.CFRelease(btn)
                         continue
-                    seen_filter = True
-                results.append((btn, parsed))
-            return results
-        except BaseException:
-            self._release_all(btn for btn, _ in results)
-            raise
-        finally:
-            self.cf.CFRelease(rows_ref)
+                    parsed = parse_sidebar_row_label(raw)
+                    if parsed["title"] in SIDEBAR_STATIC_LABELS or not seen_filter:
+                        if "AXShowMenu" not in self._get_actions(btn):
+                            self.cf.CFRelease(btn)
+                            continue
+                        seen_filter = True
+                    results.append((btn, parsed))
+                return results
+            except BaseException:
+                self._release_all(btn for btn, _ in results)
+                raise
     def _collect_menubar_items(self, app_el: int, *, retain: bool = False, max_nodes: int | None = None) -> list[tuple[int, str]]:
         with self._cf_scope(self._copy_attr(app_el, "AXMenuBar")) as mb:
             if not mb:
@@ -458,16 +456,11 @@ class MacOSAXBridge:
             with self._cf_scope(self._find_element(mb, lambda el, r: r == "AXMenuBarItem" and self._get_str(el, "AXTitle").strip().lower() in ("对话", "chats", "conversations"), skip_outline=False, max_depth=3)) as chat_menu:
                 if chat_menu is None:
                     return []
-                items: list[tuple[int, str]] = []
-                seen: set[str] = set()
+                items, seen = [], set()
                 def _collect(el: int, role: str) -> bool:
-                    if role == "AXMenuItem" and (title := self._get_str(el, "AXTitle").strip()) and title.lower() not in MENU_ACTION_ITEMS:
-                        if retain:
-                            self.cf.CFRetain(el)
-                            items.append((el, title))
-                        elif title not in seen:
-                            seen.add(title)
-                            items.append((el, title))
+                    if role == "AXMenuItem" and (title := self._get_str(el, "AXTitle").strip()) and title.lower() not in MENU_ACTION_ITEMS and (retain or title not in seen):
+                        self.cf.CFRetain(el) if retain else seen.add(title)
+                        items.append((el, title))
                     return False
                 try:
                     self._walk(chat_menu, _collect, skip_outline=False, max_depth=4, max_nodes=max_nodes)
@@ -485,15 +478,11 @@ class MacOSAXBridge:
                 current_title = normalize_window_title(self._get_str(win, "AXTitle"))
                 with self._cf_scope(self._find_sidebar_outline(win)) as outline:
                     if outline is not None:
-                        btns = self._iter_sidebar_buttons(outline, max_items=max_sidebar)
-                        try:
+                        with self._cf_pairs(self._iter_sidebar_buttons(outline, max_items=max_sidebar)) as btns:
                             for _, parsed in btns:
                                 if parsed["title"]:
                                     seen.add(parsed["title"])
-                                    parsed["source"] = "sidebar"
-                                    items.append(parsed)
-                        finally:
-                            self._release_all(btn for btn, _ in btns)
+                                    items.append({**parsed, "source": "sidebar"})
             if include_menubar:
                 for title in self._list_menubar_conversations(app_el):
                     if title not in seen:
@@ -507,12 +496,8 @@ class MacOSAXBridge:
         return bool(_wait_until(lambda: bool(cur := read()) and (titles_match(target, cur, mode="exact") or (bool(expected_prefix) and target.endswith(("…", "...")) and titles_match(expected_prefix, cur, mode="prefix") and not titles_match(expected_prefix, title_before or "", mode="prefix"))), max(0.05, timeout_s),))
     def _resolve_and_press(self, pid: int, candidates: list[tuple[int, str]], target: str, policy: AddressingPolicy, *, press: bool = True) -> tuple[str, TitleMatch]:
         match = classify_title_hits(candidates, target, allow_stem_exact=policy.allow_stem_exact)
-        if match.ambiguous:
-            return "ambiguous", match
-        if not match.has_any:
-            return "", match
-        if not press:
-            return "matched", match
+        if match.ambiguous or not match.has_any or not press:
+            return ("ambiguous" if match.ambiguous else ("matched" if match.has_any else "")), match
         if (hit := match.unique_hit) is None:
             return "", match
         stem = ellipsis_stem(hit.title, target)
@@ -520,38 +505,25 @@ class MacOSAXBridge:
             return (("sidebar_ellipsis" if (hit.kind != "exact" or stem) else "sidebar") if policy.name == "sidebar" else policy.name), match
         return ("exact_unpressed" if hit.kind == "exact" else "ellipsis_unpressed"), match
     def _open_via_sidebar(self, pid: int, outline: int, target: str, *, deep: bool) -> str:
-        fast_btns = self._iter_sidebar_buttons(outline, max_items=SIDEBAR_POLICY.fast_rows, max_rows=SIDEBAR_POLICY.fast_rows)
-        try:
-            fast_res, _ = self._resolve_and_press(pid, [(b, p["title"]) for b, p in fast_btns], target, SIDEBAR_POLICY)
-        finally:
-            self._release_all(b for b, _ in fast_btns)
         terminal = ("ambiguous", "sidebar", "sidebar_ellipsis")
+        with self._cf_pairs(self._iter_sidebar_buttons(outline, max_items=SIDEBAR_POLICY.fast_rows, max_rows=SIDEBAR_POLICY.fast_rows)) as fast_btns:
+            fast_res, _ = self._resolve_and_press(pid, [(b, p["title"]) for b, p in fast_btns], target, SIDEBAR_POLICY)
         if fast_res in terminal or not deep:
             return fast_res if fast_res in terminal else ""
-        deep_btns = self._iter_sidebar_buttons(outline, max_items=None, start_row=SIDEBAR_POLICY.fast_rows or 80)
-        try:
+        with self._cf_pairs(self._iter_sidebar_buttons(outline, max_items=None, start_row=SIDEBAR_POLICY.fast_rows or 80)) as deep_btns:
             deep_items = [(b, p["title"]) for b, p in deep_btns]
             if fast_res in ("exact_unpressed", "ellipsis_unpressed"):
                 p_res, p_match = self._resolve_and_press(pid, deep_items, target, SIDEBAR_POLICY, press=False)
-                if target.endswith(("…", "...")):
+                if target.endswith(("…", "...")) or fast_res == "exact_unpressed":
+                    return "ambiguous" if (p_match.exact if fast_res == "exact_unpressed" and not target.endswith(("…", "...")) else (p_res or p_match.has_any)) else ""
+                if not (p_match.exact and not p_match.ambiguous):
                     return "ambiguous" if (p_res or p_match.has_any) else ""
-                if fast_res == "exact_unpressed":
-                    return "ambiguous" if p_match.exact else ""
-                if p_match.exact and not p_match.ambiguous:
-                    deep_res, _ = self._resolve_and_press(pid, deep_items, target, SIDEBAR_POLICY)
-                    return deep_res if deep_res in terminal else ""
-                return "ambiguous" if (p_res or p_match.has_any) else ""
             deep_res, _ = self._resolve_and_press(pid, deep_items, target, SIDEBAR_POLICY)
             return deep_res if deep_res in terminal else ""
-        finally:
-            self._release_all(b for b, _ in deep_btns)
     def _open_via_menubar(self, app_el: int, pid: int, target_title: str) -> str:
-        menu_items = self._collect_menubar_items(app_el, retain=True)
-        try:
+        with self._cf_pairs(self._collect_menubar_items(app_el, retain=True)) as menu_items:
             res, _ = self._resolve_and_press(pid, menu_items, target_title, MENUBAR_POLICY)
             return res if res in ("ambiguous", "menubar") else ""
-        finally:
-            self._release_all(el for el, _ in menu_items)
     def _find_in_windows(self, app_el: int, predicate: Callable[[int, str], bool], *, max_nodes: int | None = None) -> int | None:
         with self._cf_scope(self._copy_attr(app_el, "AXWindows")) as wins_ref:
             for w in self._cf_array(wins_ref):
@@ -581,20 +553,14 @@ class MacOSAXBridge:
     def _open_via_search(self, app_el: int, pid: int, win_el: int, target_title: str) -> str:
         find_sf = lambda n=None: self._find_in_windows(app_el, lambda el, r: r in ("AXTextField", "AXSearchField") and self._get_str(el, "AXIdentifier") == "gemini_search_text_field", max_nodes=n)
         field = find_sf()
-        if field is None:
-            if not self._press_match(win_el, lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier") == "sidebar_header_search", max_depth=10):
-                return ""
-            if (field := _wait_until(find_sf, 1.2)) is None:
-                return ""
+        if field is None and (not self._press_match(win_el, role="AXButton", ident="sidebar_header_search", max_depth=10) or (field := _wait_until(find_sf, 1.2)) is None):
+            return ""
         try:
             if self._set_str_attr(field, "AXValue", ellipsis_stem(target_title) or target_title) != 0 or not self._get_str(field, "AXValue").strip():
                 return ""
             def _try_roots(roots: list[int], req_id: bool) -> str:
-                cands = self._collect_search_candidates(roots, target_title, require_identifier=req_id)
-                try:
+                with self._cf_pairs(self._collect_search_candidates(roots, target_title, require_identifier=req_id)) as cands:
                     return self._resolve_and_press(pid, cands, target_title, SEARCH_POLICY)[0]
-                finally:
-                    self._release_all(el for el, _ in cands)
             def _overlay_root() -> int | None:
                 node, chain = field, []
                 try:
@@ -611,24 +577,21 @@ class MacOSAXBridge:
             def _attempt() -> str | None:
                 with self._cf_scope(self._copy_attr(app_el, "AXWindows")) as wins_ref:
                     res = _try_roots([*self._cf_array(wins_ref), win_el], True)
-                if res in ("ambiguous", "search"):
-                    return res
                 if not res:
                     with self._cf_scope(_overlay_root()) as overlay:
-                        if overlay is not None and (res := _try_roots([overlay], False)) in ("ambiguous", "search"):
-                            return res
-                return None
+                        res = _try_roots([overlay], False) if overlay is not None else ""
+                return res if res in ("ambiguous", "search") else None
             return _wait_until(_attempt, 1.8, 0.08) or ""
         finally:
             for _ in range(3):
                 with self._cf_scope(find_sf(600)) as f:
                     if f is None:
                         break
-                if (cb := self._find_in_windows(app_el, lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier") == "gemini_search_close_button", max_nodes=600)) is not None:
-                    with self._cf_scope(cb):
+                with self._cf_scope(self._find_in_windows(app_el, lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier") == "gemini_search_close_button", max_nodes=600)) as cb:
+                    if cb is not None:
                         self.perform_action(cb, "AXPress")
-                elif not self._press_match(win_el, lambda el, r: r == "AXButton" and self._get_str(el, "AXIdentifier") == "sidebar_header_search", max_depth=10):
-                    self._try_action(field, "AXCancel")
+                    elif not self._press_match(win_el, role="AXButton", ident="sidebar_header_search", max_depth=10):
+                        self._try_action(field, "AXCancel")
                 time.sleep(0.25)
             with self._cf_scope(find_sf(600)) as f:
                 if f is not None:
@@ -639,11 +602,8 @@ class MacOSAXBridge:
             if outline is None:
                 titles = self._list_menubar_conversations(app_el)
             else:
-                rows = self._iter_sidebar_buttons(outline, max_items=80)
-                try:
+                with self._cf_pairs(self._iter_sidebar_buttons(outline, max_items=80)) as rows:
                     titles = [p["title"] for _, p in rows]
-                finally:
-                    self._release_all(b for b, _ in rows)
         return sum(1 for t in titles if titles_match(t, target, mode="ellipsis")) > 1
     def open_conversation(self, pid: int, target_title: str, timeout_s: float = 3.0, deep: bool = True) -> tuple[bool, str]:
         if not (target := target_title.strip()):
@@ -663,12 +623,9 @@ class MacOSAXBridge:
                 return False, "no_main_window"
             if cur and titles_match(target, cur, mode="ellipsis"):
                 return (False, "ambiguous_title") if self._is_ellipsis_ambiguous(pid, app_el, win, target) else (True, "already_open_ellipsis")
-            method = ""
             with self._cf_scope(self._ensure_sidebar_open(pid, win)) as outline:
-                if outline is not None:
-                    method = self._open_via_sidebar(pid, outline, target, deep=deep)
-            if not method:
-                method = self._open_via_menubar(app_el, pid, target) or (self._open_via_search(app_el, pid, win, target) if deep else "")
+                method = self._open_via_sidebar(pid, outline, target, deep=deep) if outline is not None else ""
+            method = method or self._open_via_menubar(app_el, pid, target) or (self._open_via_search(app_el, pid, win, target) if deep else "")
         if method == "ambiguous":
             return False, "ambiguous_title"
         if not method:
@@ -694,13 +651,7 @@ class MacOSAXBridge:
         with self._cf_scope(self._find_element(win_el, self._is_stop_element, skip_outline=True, max_depth=14)) as el:
             return el is not None
     def _press_send_button(self, win_el: int, timeout_s: float = 1.5) -> bool:
-        def _try_press() -> bool:
-            with self._cf_scope(self._find_element(win_el, self._is_send_button, skip_outline=True, max_depth=14)) as btn:
-                if btn is not None:
-                    self._try_action(btn, "AXPress")
-                    return True
-            return False
-        return bool(_wait_until(_try_press, max(0.05, timeout_s)))
+        return bool(_wait_until(lambda: self._press_match(win_el, self._is_send_button, max_depth=14, skip_outline=True, best_effort=True), max(0.05, timeout_s)))
     def write_prompt_and_submit(self, pid: int, prompt_text: str) -> tuple[bool, str]:
         if not prompt_text or not prompt_text.strip():
             return False, "empty_prompt"
@@ -787,27 +738,28 @@ class MacOSAXBridge:
         return matched
     def _find_folders_button(self, win: int) -> int | None:
         return self._find(win, role="AXButton", labels=("文件夹", "Folders"), skip_outline=True, max_depth=12)
-    def _open_folders_menu_items(self, win: int, folders_btn: int) -> tuple[int | None, list[int]]:
+    @contextmanager
+    def _folders_menu_scope(self, win: int, folders_btn: int) -> Iterator[tuple[int | None, list[int]]]:
         self._spawn_action(folders_btn, "AXPress")
         menu_el = _wait_until(lambda: self._find(folders_btn, role="AXMenu", skip_outline=False, max_depth=4) or self._find(win, role="AXMenu", skip_outline=True, max_depth=10), 2.0)
         if menu_el is None:
             self._try_action(win, "AXCancel")
-            return None, []
+            yield None, []
+            return
         items, raw_items, released = [], [], set()
         try:
             self._walk(menu_el, lambda el, r: (self.cf.CFRetain(el), raw_items.append(el), False)[2] if r == "AXMenuItem" else False, skip_outline=False, max_depth=8)
             for item in raw_items:
-                if (sub := self._find_element(item, lambda e, r, _root=item: e != _root and r == "AXMenuItem", skip_outline=False, max_depth=3, max_nodes=40)) is not None:
-                    self.cf.CFRelease(sub)
-                    self.cf.CFRelease(item)
-                    released.add(item)
-                else:
-                    items.append(item)
-            return menu_el, items
-        except BaseException:
+                with self._cf_scope(self._find_element(item, lambda e, r, _root=item: e != _root and r == "AXMenuItem", skip_outline=False, max_depth=3, max_nodes=40)) as sub:
+                    if sub is not None:
+                        self.cf.CFRelease(item)
+                        released.add(item)
+                    else:
+                        items.append(item)
+            yield menu_el, items
+        finally:
             self._release_all(item for item in raw_items if item not in released)
             self.cf.CFRelease(menu_el)
-            raise
     def list_bookmarked_folders(self, pid: int) -> list[str]:
         with self._app_window(pid) as (_, win):
             if not win:
@@ -815,17 +767,13 @@ class MacOSAXBridge:
             with self._cf_scope(self._find_folders_button(win)) as btn:
                 if btn is None:
                     return []
-                menu_el, items = self._open_folders_menu_items(win, btn)
-                if menu_el is None:
-                    return []
-                try:
+                with self._folders_menu_scope(win, btn) as (menu_el, items):
+                    if menu_el is None:
+                        return []
                     skip = ("添加新文件夹…", "Add new folder…", "Add new folder...")
                     found = list(dict.fromkeys(c for item in items for c in self._collect_texts(item, max_depth=2) if c and c not in skip))
                     self._try_action(menu_el, "AXCancel")
                     return found
-                finally:
-                    self._release_all(items)
-                    self.cf.CFRelease(menu_el)
     def attach_workspace_folder(self, pid: int, workspace_path: str, *, allow_default_removal: bool = False) -> tuple[bool, str]:
         target_res = Path(workspace_path).expanduser().resolve()
         target_dir, target_name = str(target_res), target_res.name
@@ -835,47 +783,39 @@ class MacOSAXBridge:
             if self._has_folder_chip(win, target_dir, target_name):
                 return True, "already_attached"
             folders_btn = self._find_folders_button(win)
-            if folders_btn is None and allow_default_removal and self._press_match(win, lambda el, r: r == "AXButton" and self._has_label(el, ("移除", "Remove")), max_depth=12, skip_outline=True):
+            if folders_btn is None and allow_default_removal and self._press_match(win, role="AXButton", labels=("移除", "Remove"), max_depth=12, skip_outline=True):
                 folders_btn = _wait_until(lambda: self._find_folders_button(win), 1.5)
             if folders_btn is None:
                 return False, "folders_button_not_found"
-            with self._cf_scope(folders_btn):
-                menu_el, items = self._open_folders_menu_items(win, folders_btn)
+            with self._cf_scope(folders_btn), self._folders_menu_scope(win, folders_btn) as (menu_el, items):
                 if menu_el is None:
                     return False, "folders_menu_did_not_open"
-                try:
-                    matched_item, name_matches, available = None, [], []
-                    for item in items:
-                        for cand in self._collect_texts(item, max_depth=2):
-                            if cand and cand not in available:
-                                available.append(cand)
-                            if cand == target_dir or _ax_best_effort(lambda _c=cand: (p := Path(_c).expanduser()).is_absolute() and p.resolve() == target_res, False):
-                                matched_item = item
-                                break
-                            if cand == target_name:
-                                name_matches.append(item)
-                        if matched_item is not None:
+                matched_item, name_matches, available = None, [], []
+                for item in items:
+                    for cand in self._collect_texts(item, max_depth=2):
+                        if cand and cand not in available:
+                            available.append(cand)
+                        if cand == target_dir or _ax_best_effort(lambda _c=cand: (p := Path(_c).expanduser()).is_absolute() and p.resolve() == target_res, False):
+                            matched_item = item
                             break
-                    if matched_item is None and len(name_matches) == 1:
-                        matched_item = name_matches[0]
+                        if cand == target_name:
+                            name_matches.append(item)
                     if matched_item is not None:
-                        self.perform_action(matched_item, "AXPress")
-                        return True, ("attached" if _wait_until(lambda: self._has_folder_chip(win, target_dir, target_name), 1.5) else "attached_unverified")
-                    self._try_action(menu_el, "AXCancel")
-                    return False, "workspace_not_bookmarked_in_gemini:" + ",".join(available[:10])
-                finally:
-                    self._release_all(items)
-                    self.cf.CFRelease(menu_el)
+                        break
+                if matched_item is None and len(name_matches) == 1:
+                    matched_item = name_matches[0]
+                if matched_item is not None:
+                    self.perform_action(matched_item, "AXPress")
+                    return True, ("attached" if _wait_until(lambda: self._has_folder_chip(win, target_dir, target_name), 1.5) else "attached_unverified")
+                self._try_action(menu_el, "AXCancel")
+                return False, "workspace_not_bookmarked_in_gemini:" + ",".join(available[:10])
     def _find_rename_target_button(self, pid: int, outline: int, current_title: str) -> tuple[int | None, str]:
         def _scan(max_items: int | None, wanted: str) -> int | None:
-            btns = self._iter_sidebar_buttons(outline, max_items=max_items)
-            try:
+            with self._cf_pairs(self._iter_sidebar_buttons(outline, max_items=max_items)) as btns:
                 if (hit := classify_title_hits([(b, p["title"]) for b, p in btns], wanted).unique_hit) is not None:
                     self.cf.CFRetain(hit.element)
                     return int(hit.element)
                 return None
-            finally:
-                self._release_all(b for b, _ in btns)
         wanted = current_title
         for _ in range(3):
             wanted = self.get_window_title(pid) or current_title
@@ -893,30 +833,30 @@ class MacOSAXBridge:
         return None, wanted
     def _open_rename_menu_and_press(self, win: int, target_btn: int) -> bool:
         self._spawn_action(target_btn, "AXShowMenu")
-        rename_labels, deadline = ("重命名", "rename", "重命名…", "rename…"), time.monotonic() + 1.5
-        while time.monotonic() < deadline:
-            if (menu_el := self._find(target_btn, role="AXMenu", skip_outline=False, max_depth=4) or self._find(win, role="AXMenu", skip_outline=False, max_depth=10)) is not None:
-                with self._cf_scope(menu_el):
+        rename_labels = ("重命名", "rename", "重命名…", "rename…")
+        def _try_menu() -> bool:
+            with self._cf_scope(self._find(target_btn, role="AXMenu", skip_outline=False, max_depth=4) or self._find(win, role="AXMenu", skip_outline=False, max_depth=10)) as menu_el:
+                if menu_el is not None:
                     if self._press_match(menu_el, lambda el, r: r == "AXMenuItem" and self._get_str(el, "AXTitle").strip().lower() in rename_labels, max_depth=4):
                         return True
                     self._try_action(menu_el, "AXCancel")
-            time.sleep(0.05)
-        return False
+            return False
+        return bool(_wait_until(_try_menu, 1.5))
     def _rename_dialog_containers(self, app_el: int, win: int) -> list[int]:
         containers: list[int] = []
+        def _add(el: int) -> None:
+            self.cf.CFRetain(el)
+            containers.append(el)
         with self._cf_scope(self._copy_attr(win, "AXSheets")) as sheets:
             for s in self._cf_array(sheets):
-                self.cf.CFRetain(s)
-                containers.append(s)
+                _add(s)
         dlg_titles = ("重命名此对话", "重命名此任务", "Rename this chat", "Rename this task")
         with self._cf_scope(self._copy_attr(app_el, "AXWindows")) as wins_ref:
             for w in self._cf_array(wins_ref):
                 if w != win and self._get_str(w, "AXTitle").strip() in dlg_titles:
-                    self.cf.CFRetain(w)
-                    containers.append(w)
+                    _add(w)
         if not containers:
-            self.cf.CFRetain(win)
-            containers.append(win)
+            _add(win)
         return containers
     def _fill_and_confirm_rename(self, container: int, new_title: str) -> bool | None:
         tf = self._find_element(container, lambda el, r: r == "AXTextField" and self._get_str(el, "AXIdentifier") not in ("settings_search_field", "gemini_search_text_field"), skip_outline=False, max_depth=14)
@@ -932,10 +872,8 @@ class MacOSAXBridge:
             containers = self._rename_dialog_containers(app_el, win)
             try:
                 for c in containers:
-                    if (res := self._fill_and_confirm_rename(c, new_title)):
-                        return True
-                    if res is False:
-                        break
+                    if (res := self._fill_and_confirm_rename(c, new_title)) is not None:
+                        return res
                 return False
             finally:
                 self._release_all(containers)
@@ -947,9 +885,7 @@ class MacOSAXBridge:
             if not win:
                 return False, current_title
             with self._cf_scope(self._ensure_sidebar_open(pid, win)) as outline:
-                if outline is None:
-                    return False, current_title
-                target_btn, _ = self._find_rename_target_button(pid, outline, current_title)
+                target_btn = self._find_rename_target_button(pid, outline, current_title)[0] if outline is not None else None
             if target_btn is None:
                 return False, current_title
             with self._cf_scope(target_btn):
@@ -1004,10 +940,7 @@ class MacOSAXBridge:
                 if ident:
                     if ident in ("stop_button", "AGENT_WORK_PANE_STOP_BUTTON"):
                         state.busy = True
-                    for cid in CONFIRMATION_CARD_IDS:
-                        if cid in ident:
-                            state.confirmation_card = cid
-                            break
+                    state.confirmation_card = next((cid for cid in CONFIRMATION_CARD_IDS if cid in ident), state.confirmation_card)
                 if role == "AXGroup" and not state.confirmation_card and len(flat := desc.strip()) <= 300 and any(flat.startswith(m) for m in CLARIFYING_CARD_MARKERS):
                     state.confirmation_card = "clarifying_questions"
                 if role == "AXButton":
@@ -1081,9 +1014,7 @@ class MacOSAXBridge:
                 else:
                     settled_since = None
                 time.sleep(0.3)
-            if actual_title in NEW_CHAT_TITLES:
-                actual_title = self.get_window_title(pid) or ""
-            if actual_title in NEW_CHAT_TITLES:
+            if actual_title in NEW_CHAT_TITLES and (actual_title := self.get_window_title(pid) or "") in NEW_CHAT_TITLES:
                 return False, "auto_title_not_generated", last_reply
             title = self.get_window_title(pid) or actual_title
         if not rename:
@@ -1100,11 +1031,7 @@ class DiagnosticLogWatcher:
     def _newest_log(self) -> Path | None:
         if not self.log_dir.is_dir():
             return None
-        cands = []
-        for entry in self.log_dir.glob("diagnostic*.log"):
-            if _ax_best_effort(entry.is_file, False):
-                if (st := _ax_best_effort(entry.stat, None)) is not None:
-                    cands.append((st.st_mtime_ns, entry.name, entry))
+        cands = [(st.st_mtime_ns, e.name, e) for e in self.log_dir.glob("diagnostic*.log") if _ax_best_effort(e.is_file, False) and (st := _ax_best_effort(e.stat, None)) is not None]
         return max(cands, key=lambda x: (x[0], x[1]))[2] if cands else None
     def snapshot(self) -> None:
         self.current_log, self.offset, self.tail_buf = self._newest_log(), 0, ""
@@ -1112,8 +1039,7 @@ class DiagnosticLogWatcher:
             self.offset = _ax_best_effort(lambda: self.current_log.stat().st_size, 0)  # type: ignore[union-attr]
     def _read_tail(self, path: Path, offset: int) -> tuple[str, int]:
         try:
-            sz = path.stat().st_size
-            if sz < offset:
+            if (sz := path.stat().st_size) < offset:
                 offset, self.tail_buf = 0, ""
             if sz > offset:
                 with path.open("rb") as fh:
@@ -1139,8 +1065,7 @@ class DiagnosticLogWatcher:
             return False
         combined = self.tail_buf + "".join(chunks)
         last_done = max((combined.rfind(m) for m in DIAGNOSTIC_DONE_MARKERS), default=-1)
-        last_act = max((combined.rfind(m) for m in DIAGNOSTIC_ACTIVITY_MARKERS), default=-1)
-        saw_done = last_done != -1 and last_done > last_act
+        saw_done = last_done != -1 and last_done > max((combined.rfind(m) for m in DIAGNOSTIC_ACTIVITY_MARKERS), default=-1)
         nl = combined.rfind("\n")
         self.tail_buf = "" if (saw_done or combined.endswith("\n")) else (combined[nl + 1 :] if nl != -1 else combined)[-256:]
         return saw_done
