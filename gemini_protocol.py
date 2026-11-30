@@ -31,18 +31,10 @@ def is_chrome_text(text: str, *, allow_greeting: bool = True) -> bool:
     return text.endswith("，想聊点什么？") or "what’s on your mind?" in low or "what's on your mind?" in low
 def parse_model_label(raw: str) -> str | None:
     text = (raw or "").strip()
-    for sep in ("，", ",", ":", "："):
-        if sep in text:
-            return text.split(sep, 1)[0].strip() or None
-    return text or None
+    return next((text.split(sep, 1)[0].strip() or None for sep in ("，", ",", ":", "：") if sep in text), text or None)
 def normalize_window_title(raw: str) -> str:
     text = (raw or "").strip()
-    if text == "Gemini":
-        return ""
-    for prefix in ("Gemini - ", "Gemini — ", "Gemini – ", "Gemini: "):
-        if text.startswith(prefix):
-            return text[len(prefix):].strip()
-    return text
+    return "" if text == "Gemini" else next((text[len(p):].strip() for p in ("Gemini - ", "Gemini — ", "Gemini – ", "Gemini: ") if text.startswith(p)), text)
 def normalize_title_text(title: str) -> str:
     return re.sub(r"\s+", " ", title or "").strip().strip("\"'`“”‘’「」『』").strip()
 
@@ -57,7 +49,6 @@ class AddressingPolicy(NamedTuple):
     allow_stem_exact: bool = False
     press_timeout_s: float = 0.8
 @dataclass(frozen=True)
-
 class TitleMatch:
     exact: tuple[TitleHit, ...]
     ellipsis: tuple[TitleHit, ...]
@@ -67,10 +58,8 @@ class TitleMatch:
     def unique_hit(self) -> TitleHit | None:
         if self.ambiguous:
             return None
-        if len(self.exact) == 1:
-            return self.exact[0]
         sec = (*self.stem_exact, *self.ellipsis)
-        return sec[0] if (not self.exact and len(sec) == 1) else None
+        return self.exact[0] if len(self.exact) == 1 else (sec[0] if not self.exact and len(sec) == 1 else None)
     @property
     def has_any(self) -> bool:
         return bool(self.exact or self.stem_exact or self.ellipsis)
@@ -110,16 +99,9 @@ def classify_title_hits(items: list[tuple[Any, str]], target: str, *, allow_stem
     return TitleMatch(tuple(exact), tuple(ellipsis), ambiguous, tuple(stem_exact))
 def parse_sidebar_row_label(raw: str) -> dict[str, Any]:
     def _strip(s: str, suffixes: tuple[str, ...]) -> tuple[str, bool]:
-        for suf in suffixes:
-            if s.endswith(suf):
-                return s[: -len(suf)].rstrip(), True
-        return s, False
+        return next(((s[: -len(suf)].rstrip(), True) for suf in suffixes if s.endswith(suf)), (s, False))
     text, pinned = _strip((raw or "").strip(), ("，已固定", ", Pinned"))
-    title, badge = text, None
-    for rx in _BADGE_PATTERNS:
-        if (m := rx.match(text)):
-            title, badge = m.group(1).strip(), _BADGE_MAP[m.group(2)]
-            break
+    title, badge = next(((m.group(1).strip(), _BADGE_MAP[m.group(2)]) for rx in _BADGE_PATTERNS if (m := rx.match(text))), (text, None))
     if not pinned:
         title, pinned = _strip(title, ("，已固定", ", Pinned"))
     title, _ = _strip(title, (", On this Mac", "，在此 Mac 上"))
@@ -154,18 +136,11 @@ def clip_to_limits(text: str, max_bytes: int, max_lines: int) -> str:
     return out + notice if clipped else out
 def _find_baseline_cut(chunks: list[str], base: list[str]) -> int:
     blen = len(base)
-    for i in range(len(chunks) - blen + 1):
-        if chunks[i : i + blen] == base:
-            return i + blen
-    for k in range(min(blen, len(chunks)), 0, -1):
-        if chunks[:k] == base[-k:]:
-            return k
-    for anchor in reversed(base[-8:]):
-        if len(anchor) >= 6:
-            for idx in range(len(chunks) - 1, -1, -1):
-                if chunks[idx] == anchor:
-                    return idx + 1
-    return 0
+    if (i := next((i for i in range(len(chunks) - blen + 1) if chunks[i : i + blen] == base), None)) is not None:
+        return i + blen
+    if (k := next((k for k in range(min(blen, len(chunks)), 0, -1) if chunks[:k] == base[-k:]), 0)):
+        return k
+    return next((idx + 1 for anchor in reversed(base[-8:]) if len(anchor) >= 6 for idx in range(len(chunks) - 1, -1, -1) if chunks[idx] == anchor), 0)
 def _cut_after_raw_prompt(chunks: list[str], cut_idx: int, sent_text: str) -> list[str]:
     if not sent_text:
         return chunks[cut_idx:]
@@ -175,35 +150,24 @@ def _cut_after_raw_prompt(chunks: list[str], cut_idx: int, sent_text: str) -> li
     if idx is None and span >= 2:
         idx = next((i + span for i in range(cut_idx, len(chunks) - span + 1) if [c.strip() for c in chunks[i : i + span]] == sent_lines), None)
     tail = chunks[idx if idx is not None else cut_idx :]
-    if tail and tail[0].strip() == sent_text:
-        return tail[1:]
-    return tail[span:] if (span and len(tail) >= span and [c.strip() for c in tail[:span]] == sent_lines) else tail
+    return tail[1:] if (tail and tail[0].strip() == sent_text) else (tail[span:] if (span and len(tail) >= span and [c.strip() for c in tail[:span]] == sent_lines) else tail)
 def extract_gemini_reply(poll_text: str, task_id: str, *, baseline_text: str = "", baseline_chunks: list[str] | None = None, current_chunks: list[str] | None = None, raw_mode: bool = False, sent_message: str = "", max_bytes: int = DEFAULT_MAX_MESSAGE_BYTES, max_lines: int = DEFAULT_MAX_MESSAGE_LINES,) -> tuple[bool, str]:
     start_m, done_m = f"{SENTINEL_START_PREFIX}{task_id}{SENTINEL_SUFFIX}", f"{SENTINEL_DONE_PREFIX}{task_id}{SENTINEL_SUFFIX}"
     sent_text = sent_message.replace("\r\n", "\n").replace("\r", "\n").strip() if sent_message else ""
     if current_chunks is not None:
-        chunks = [c for c in current_chunks if c and c.strip()]
-        base = [c for c in (baseline_chunks or []) if c and c.strip()]
-        s_idx = -1
-        if not raw_mode:
-            s_idxs = [i for i, ch in enumerate(chunks) if start_m in ch]
-            e_idxs = [i for i in s_idxs if "--- TASK ---" in chunks[i]]
-            s_idx = e_idxs[0] if e_idxs else (s_idxs[0] if s_idxs else -1)
+        chunks, base = [c for c in current_chunks if c and c.strip()], [c for c in (baseline_chunks or []) if c and c.strip()]
+        s_idxs = [] if raw_mode else [i for i, ch in enumerate(chunks) if start_m in ch]
+        s_idx = next((i for i in s_idxs if "--- TASK ---" in chunks[i]), s_idxs[0] if s_idxs else -1)
         cut_idx = s_idx + 1 if s_idx != -1 else 0
         if not raw_mode:
-            for idx in range(s_idx if s_idx != -1 else len(chunks)):
-                if any(m.group(0) != done_m for m in _ANY_DONE_RE.finditer(chunks[idx])):
-                    cut_idx = max(cut_idx, idx + 1)
+            cut_idx = max(cut_idx, max((idx + 1 for idx in range(s_idx if s_idx != -1 else len(chunks)) if any(m.group(0) != done_m for m in _ANY_DONE_RE.finditer(chunks[idx]))), default=0))
         if base and s_idx == -1:
             cut_idx = max(cut_idx, _find_baseline_cut(chunks, base))
         raw_reply = "\n".join(_cut_after_raw_prompt(chunks, cut_idx, sent_text) if raw_mode else chunks[cut_idx:])
     else:
         raw_reply = poll_text or ""
         if not raw_mode and start_m in raw_reply:
-            positions, pos = [], raw_reply.find(start_m)
-            while pos != -1:
-                positions.append(pos)
-                pos = raw_reply.find(start_m, pos + 1)
+            positions = [m.start() for m in re.finditer(re.escape(start_m), raw_reply)]
             after = raw_reply[next((p for p in positions if "--- TASK ---" in raw_reply[p:]), positions[0]) + len(start_m) :]
             if "--- TASK ---" in after:
                 return False, ""
